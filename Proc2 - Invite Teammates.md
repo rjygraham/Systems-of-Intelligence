@@ -17,11 +17,18 @@
 
 ## Prepare the CLI environment
 
-For the recommended scripted setup, install Docker Desktop with Linux containers, Visual Studio Code, and the [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers). Open this folder in VS Code, then run **Dev Containers: Reopen in Container** from the Command Palette.
+Choose either a **local installation** or the **optional dev container**. Docker is not required for local execution.
+
+| Environment | Prerequisites |
+|---|---|
+| PowerShell on Windows, Linux, or macOS | [PowerShell 7.3 or later](https://learn.microsoft.com/powershell/scripting/install/installing-powershell) (`pwsh`) and [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) (`az`) on your PATH. No additional PowerShell modules are required. |
+| Bash on Linux, macOS, or WSL | Bash 4 or later, Azure CLI, `jq`, and `openssl` on your PATH. macOS's bundled Bash 3.2 is too old; install a current Bash or use PowerShell. With WSL, install `jq` and `openssl` in Linux. Use either native Linux Azure CLI or the Windows Azure CLI available through WSL interoperability; the scripts convert request-file paths for the Windows CLI. |
+| Git Bash on Windows | Git Bash, PowerShell 7.3 or later, and Azure CLI. The Bash entry point invokes the sibling PowerShell script so credential files receive Windows ACL protection; `jq` and `openssl` are not needed for this path. |
+| Optional Linux dev container | Docker Desktop with Linux containers, Visual Studio Code, and the [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers). Open this folder and run **Dev Containers: Reopen in Container**. |
 
 The `.devcontainer\devcontainer.json` configuration includes **Azure CLI**, **Bicep**, and **PowerShell**; `jq` and `openssl` are also available for the Bash script. Azure CLI's `az ad` commands manage Entra users and groups, so no separate Entra CLI is required. The container does not install Node.js or npm packages.
 
-Sign in inside the container; host Azure credentials are not mounted or copied. With `--use-device-code`, complete the sign-in and MFA in your host browser. Do not store passwords or tokens in the container configuration.
+Sign in from the environment where you will run the script. Native Linux Azure CLI in WSL has its own sign-in; Windows Azure CLI invoked from WSL uses the Windows CLI's sign-in. Run `command -v az` and `az --version` in WSL to check which CLI is selected. Container sign-ins are separate, and host Azure credentials are not mounted or copied into the dev container. With `--use-device-code`, complete sign-in and MFA in your browser. Do not store passwords or tokens in configuration files.
 
 ## Run the team setup script (recommended)
 
@@ -32,7 +39,7 @@ Run **one** of the scripts below instead of the manual provisioning steps in Par
 | Bash | `scripts\bootstrap-team.sh` |
 | PowerShell | `scripts\bootstrap-team.ps1` |
 
-Open a terminal in the dev container at this folder's root. Sign in first, completing MFA, then run your chosen version.
+Open a local terminal or dev-container terminal at this folder's root. Sign in first, completing MFA, then run your chosen version. Use `pwsh`, not Windows Script Host (`wsh`) or Windows PowerShell 5.1 (`powershell`), for the PowerShell script.
 
 **Bash:**
 
@@ -50,11 +57,13 @@ pwsh -NoProfile -File ./scripts/bootstrap-team.ps1 -TenantId "<tenant-id>" -Subs
 
 Both versions discover the tenant's initial `onmicrosoft.com` domain, create **Azure Admin**, make the signed-in admin its group owner, create **hack-user01** through **hack-user05**, add them as members, create **hack-rg**, and assign **Owner** and **Container Apps SandboxGroup Data Owner** to the group at **hack-rg scope only**. They verify the subscription/tenant, group membership, and role assignments. They do not grant directory administrator roles, register resource providers, assign service-specific data roles, or remove old subscription-level assignments.
 
-The scripts display the target subscription and ask you to type its ID before making changes. `--yes` (Bash) or `-Yes` (PowerShell) skips that confirmation only; review the target first. Azure subscription ownership does not imply Entra administration rights, and the scripts cannot establish that the signed-in user was historically the trial's creator.
+The supplied tenant and subscription IDs select the target; the scripts validate them against your Azure sign-in and display the setup scope without asking you to type the subscription ID again. Review the arguments before running. The older `--yes` (Bash) and `-Yes` (PowerShell) flags are accepted for compatibility but are no longer needed. Azure subscription ownership does not imply Entra administration rights, and the scripts cannot establish that the signed-in user was historically the trial's creator.
 
-**Credential handling:** Each run writes private, unencrypted JSON records under `$HOME/.hackathon-credentials/setup.*`, outside the workspace (directory mode `700`, file mode `600`). New users get distinct cryptographically generated initial passwords and must change them at first sign-in. Passwords are not printed or passed as CLI argument values. Import the records into your approved password manager, record each user's assigned participant, and remove the local copies after confirming the import. Do this before rebuilding the container: its home directory is not a permanent credential vault. Do not run with CLI debug logging or publish the credential files.
+**Credential handling:** Each run writes private, unencrypted JSON records under `.hackathon-credentials` in the executing user's home directory, outside the workspace (for example, `$HOME/.hackathon-credentials/setup.*` on Linux/macOS or `$HOME\.hackathon-credentials\setup.*` in Windows PowerShell 7). On Linux/macOS, directories use mode `700` and files mode `600`; on Windows, directories and their files use an inheritance-protected ACL granting only the current user access. New users get distinct cryptographically generated initial passwords and must change them at first sign-in. Passwords are not printed or passed as CLI argument values. Import the records into your approved password manager, record each user's assigned participant, and remove the local copies after confirming the import. For container runs, do this before rebuilding: its home directory is not a permanent credential vault. Do not run with CLI debug logging or publish the credential files.
 
 **Reruns:** Existing `hack-rg` is reused only when its region matches. Existing groups or users require explicit `--reuse-existing` or `-ReuseExisting` after you verify they are the intended identities. Passwords on reused users are never reset or recovered; keep their original records. The scripts reject duplicate group names, unsupported user/group types, unexpected group members, and conditional role assignments that do not match this setup. Failures stop the script without rolling back resources. A `creation-pending` credential record means the request may have succeeded without a response; check Entra before rerunning. Preserve those records and resolve any permission or propagation errors first.
+
+If a WSL run reports **Unable to read JSON request payload**, check that you have the current scripts. Older versions passed a Linux file path directly to Windows Azure CLI; the current versions detect that combination and convert the path with `wslpath`. Do not work around the error by putting the password or JSON body directly into command arguments. After checking any partially created resources, rerun with the reuse flag and keep the original credential records.
 
 **After a successful run:** Record the displayed **Azure Admin object ID** for Procedure 3, import the credential records into your password manager, and go directly to **Part E**. Do not repeat Parts A-D. If upgrading an earlier setup, remove the group's old subscription-wide Contributor assignment as described in Part D.
 

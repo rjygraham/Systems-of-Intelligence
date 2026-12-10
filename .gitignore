@@ -36,6 +36,18 @@ hack-user[0-9][0-9].json
 *.swp
 *.swo
 
+# Dev containers: keep shared configs, Dockerfiles, and devcontainer-lock.json
+.devcontainer.local.json
+.devcontainer/**/*.local.json
+.devcontainer/**/*.local.yml
+.devcontainer/**/*.local.yaml
+.devcontainer/**/Dockerfile.local
+.devcontainer/**/.local/
+.devcontainer/**/cache/
+.devcontainer/**/logs/
+.devcontainer/**/tmp/
+.devcontainer/**/volumes/
+
 # Claude Code: keep shared settings, commands, skills, agents, and CLAUDE.md
 .claude/settings.local.json
 .claude/settings.local.*.json
