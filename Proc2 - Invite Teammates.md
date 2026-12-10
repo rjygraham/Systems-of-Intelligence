@@ -45,8 +45,11 @@ Open a local terminal or dev-container terminal at this folder's root. Sign in f
 
 ```shell
 az login --tenant "<tenant-id>" --use-device-code
+sed -i 's/\r$//' scripts/bootstrap-team.sh
 bash scripts/bootstrap-team.sh "<tenant-id>" "<subscription-id>" "westus3"
 ```
+
+The `sed` step removes Windows CRLF line endings before running the script. On macOS, use `sed -i '' $'s/\r$//' scripts/bootstrap-team.sh` instead.
 
 **PowerShell:**
 
