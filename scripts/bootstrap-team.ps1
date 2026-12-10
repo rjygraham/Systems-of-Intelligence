@@ -1,0 +1,223 @@
+#requires -Version 7.3
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][guid]$TenantId,
+    [Parameter(Mandatory)][guid]$SubscriptionId,
+    [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z][a-zA-Z0-9]+$')][string]$Location,
+    [switch]$ReuseExisting,
+    [switch]$Yes
+)
+
+Set-PSDebug -Off
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+if (-not $IsLinux) { throw 'Run this script with PowerShell in the Linux dev container.' }
+if (-not (Get-Command az -ErrorAction SilentlyContinue)) { throw 'Azure CLI is required.' }
+
+function Invoke-AzJson {
+    param([string[]]$Arguments)
+    $output = & az @Arguments --only-show-errors --output json
+    if ($LASTEXITCODE -ne 0) {
+        throw "Azure CLI failed: $($Arguments[0]). Check the error above and your directory/Azure permissions."
+    }
+    if ($output) { ($output -join "`n") | ConvertFrom-Json }
+}
+
+function Write-PrivateJson {
+    param([string]$Path, [object]$Value)
+    $temporaryPath = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $Value | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $temporaryPath -Encoding utf8NoBOM
+        [IO.File]::SetUnixFileMode($temporaryPath, [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite)
+        [IO.File]::Move($temporaryPath, $Path, $true)
+    } finally {
+        if (Test-Path -LiteralPath $temporaryPath) { Remove-Item -LiteralPath $temporaryPath }
+    }
+}
+
+function Get-ExactRoleAssignments {
+    param([string]$Role)
+    $roleId = ($Role -split '/')[-1]
+    @(Invoke-AzJson -Arguments @('role', 'assignment', 'list', '--scope', $scope,
+        '--assignee-object-id', $groupId, '--fill-principal-name', 'false', '--fill-role-definition-name', 'false')) |
+        Where-Object { $_.scope -ieq $scope -and $_.principalId -eq $groupId -and
+            ($_.roleDefinitionId -split '/')[-1] -eq $roleId }
+}
+
+$tenant = $TenantId.ToString()
+$subscription = $SubscriptionId.ToString()
+$Location = $Location.ToLowerInvariant()
+$requestFile = $null
+$credentialsDir = $null
+try {
+    $null = Invoke-AzJson -Arguments @('account', 'set', '--subscription', $subscription)
+    $account = Invoke-AzJson -Arguments @('account', 'show')
+    if ($account.tenantId -ne $tenant -or $account.id -ne $subscription -or
+        $account.state -ne 'Enabled' -or $account.user.type -ne 'user') {
+        throw 'Sign in as the original trial owner in the specified tenant and subscription.'
+    }
+    $admin = Invoke-AzJson -Arguments @('ad', 'signed-in-user', 'show')
+    $domains = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url',
+        'https://graph.microsoft.com/v1.0/domains?$select=id,isInitial,isVerified')
+    $initialDomains = @($domains.value | Where-Object { $_.isInitial -and $_.isVerified })
+    if ($initialDomains.Count -ne 1 -or $initialDomains[0].id -notmatch '^[a-zA-Z0-9-]+\.onmicrosoft\.com$') {
+        throw 'Expected one verified initial onmicrosoft.com domain.'
+    }
+    $domain = $initialDomains[0].id
+    $regions = @(Invoke-AzJson -Arguments @('account', 'list-locations'))
+    if ($Location -notin $regions.name) { throw 'The requested region is not available in this subscription.' }
+    $sandboxRoles = @(Invoke-AzJson -Arguments @('role', 'definition', 'list', '--name', 'Container Apps SandboxGroup Data Owner'))
+    if ($sandboxRoles.Count -ne 1) { throw 'SandboxGroup Data Owner role is not available.' }
+    $sandboxRole = $sandboxRoles[0].id
+    $ownerRole = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'
+    $scope = "/subscriptions/$subscription/resourceGroups/hack-rg"
+
+    $groups = @(Invoke-AzJson -Arguments @('ad', 'group', 'list', '--filter', "displayName eq 'Azure Admin'"))
+    if ($groups.Count -gt 1) { throw 'Multiple groups named Azure Admin exist. Resolve the ambiguity first.' }
+    $groupId = $null
+    if ($groups.Count -eq 1) {
+        if (-not $ReuseExisting) { throw 'Azure Admin already exists. Verify its identity and use -ReuseExisting to reuse it.' }
+        $groupId = $groups[0].id
+        $group = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url',
+            "https://graph.microsoft.com/v1.0/groups/${groupId}?`$select=id,securityEnabled,mailEnabled,isAssignableToRole,groupTypes")
+        if (-not $group.securityEnabled -or $group.mailEnabled -or
+            $group.isAssignableToRole -eq $true -or @($group.groupTypes).Count -ne 0) {
+            throw 'Azure Admin must be an assigned-membership security group, not a directory-role-assignable group.'
+        }
+    }
+    $existingUsers = @{}
+    $expectedIds = @()
+    foreach ($number in 1..5) {
+        $nickname = 'hack-user{0:00}' -f $number
+        $upn = "$nickname@$domain"
+        $users = @(Invoke-AzJson -Arguments @('ad', 'user', 'list', '--filter', "userPrincipalName eq '$upn'"))
+        if ($users.Count -gt 1) { throw "Multiple users matched $upn." }
+        if ($users.Count -eq 1) {
+            if (-not $ReuseExisting) { throw "$upn already exists. Verify its identity and use -ReuseExisting to reuse it." }
+            $userId = $users[0].id
+            $user = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url',
+                "https://graph.microsoft.com/v1.0/users/${userId}?`$select=id,userPrincipalName,userType,accountEnabled,creationType")
+            if ($user.userType -ne 'Member' -or -not $user.accountEnabled -or $user.creationType -eq 'Invitation') {
+                throw "$upn is not an enabled tenant-local member."
+            }
+            $existingUsers[$nickname] = $user
+            $expectedIds += $user.id
+        }
+    }
+    if ($groupId) {
+        $members = @(Invoke-AzJson -Arguments @('ad', 'group', 'member', 'list', '--group', $groupId))
+        if (@($members | Where-Object { $_.id -notin $expectedIds }).Count -gt 0) {
+            throw 'Azure Admin contains members other than the five intended users. Review membership before granting Owner.'
+        }
+    }
+    $groupExists = Invoke-AzJson -Arguments @('group', 'exists', '--name', 'hack-rg')
+    if ($groupExists) {
+        $resourceGroup = Invoke-AzJson -Arguments @('group', 'show', '--name', 'hack-rg')
+        if ($resourceGroup.location -ne $Location) { throw 'hack-rg exists in a different region. Rerun with its existing region.' }
+    }
+
+    Write-Host "Tenant: $tenant; subscription: $subscription; region: $Location"
+    Write-Host "Will provision Azure Admin, hack-user01 through hack-user05@$domain, and hack-rg."
+    Write-Host "Azure Admin will receive Owner and SandboxGroup Data Owner ONLY on $scope."
+    if (-not $Yes -and (Read-Host 'Type the subscription ID to continue') -ne $subscription) {
+        throw 'Confirmation did not match; nothing was provisioned.'
+    }
+
+    $credentialsRoot = Join-Path $HOME '.hackathon-credentials'
+    if ((Test-Path -LiteralPath $credentialsRoot) -and (Get-Item -LiteralPath $credentialsRoot -Force).LinkType) {
+        throw 'The credential directory must not be a symbolic link.'
+    }
+    $directoryMode = [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute
+    $null = [IO.Directory]::CreateDirectory($credentialsRoot, $directoryMode)
+    [IO.File]::SetUnixFileMode($credentialsRoot, $directoryMode)
+    $credentialsDir = Join-Path $credentialsRoot "setup.$([guid]::NewGuid().ToString('N'))"
+    $null = [IO.Directory]::CreateDirectory($credentialsDir, $directoryMode)
+    Write-Host "Sensitive credential records: $credentialsDir"
+    Write-Host 'Import these files into your approved password manager before rebuilding the container. Do not share the whole directory.'
+
+    if (-not $groupId) {
+        $group = Invoke-AzJson -Arguments @('ad', 'group', 'create', '--display-name', 'Azure Admin',
+            '--mail-nickname', 'AzureAdmin', '--description', 'Hackathon team resource access')
+        $groupId = $group.id
+    }
+    $owners = @(Invoke-AzJson -Arguments @('ad', 'group', 'owner', 'list', '--group', $groupId))
+    if (@($owners | Where-Object { $_.id -eq $admin.id }).Count -eq 0) {
+        $null = Invoke-AzJson -Arguments @('ad', 'group', 'owner', 'add', '--group', $groupId, '--owner-object-id', $admin.id)
+    }
+
+    $expectedIds = @()
+    foreach ($number in 1..5) {
+        $nickname = 'hack-user{0:00}' -f $number
+        $upn = "$nickname@$domain"
+        $recordPath = Join-Path $credentialsDir "$nickname.json"
+        $record = [ordered]@{ tenantId = $tenant; subscriptionId = $subscription; userPrincipalName = $upn }
+        if ($existingUsers.ContainsKey($nickname)) {
+            $userId = $existingUsers[$nickname].id
+            $record.id = $userId
+            $record.status = 'reused-password-unchanged'
+            Write-PrivateJson -Path $recordPath -Value $record
+        } else {
+            $password = 'Aa1!' + [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(24))
+            $requestFile = Join-Path $credentialsDir 'request.json'
+            $body = @{
+                accountEnabled = $true; displayName = ('Hackathon User {0:00}' -f $number)
+                mailNickname = $nickname; userPrincipalName = $upn; userType = 'Member'
+                passwordProfile = @{ forceChangePasswordNextSignIn = $true; password = $password }
+            }
+            Write-PrivateJson -Path $requestFile -Value $body
+            # Persist the password before the request, in case the service accepts it but the response is lost.
+            $record.initialPassword = $password
+            $record.status = 'creation-pending'
+            Write-PrivateJson -Path $recordPath -Value $record
+            $user = Invoke-AzJson -Arguments @('rest', '--method', 'post', '--url', 'https://graph.microsoft.com/v1.0/users',
+                '--headers', 'Content-Type=application/json', '--body', "@$requestFile")
+            $userId = $user.id
+            Remove-Item -LiteralPath $requestFile
+            $requestFile = $null
+            $password = $null
+            $body = $null
+            $record.id = $userId
+            $record.status = 'created'
+            Write-PrivateJson -Path $recordPath -Value $record
+        }
+        $expectedIds += $userId
+        $membership = Invoke-AzJson -Arguments @('ad', 'group', 'member', 'check', '--group', $groupId, '--member-id', $userId)
+        if (-not $membership.value) {
+            $null = Invoke-AzJson -Arguments @('ad', 'group', 'member', 'add', '--group', $groupId, '--member-id', $userId)
+        }
+        Write-Host "Ready: $upn"
+    }
+
+    if (-not $groupExists) {
+        $null = Invoke-AzJson -Arguments @('group', 'create', '--name', 'hack-rg', '--location', $Location)
+    }
+    foreach ($role in @($ownerRole, $sandboxRole)) {
+        $assignments = @(Get-ExactRoleAssignments -Role $role)
+        if ($assignments.Count -eq 0) {
+            $null = Invoke-AzJson -Arguments @('role', 'assignment', 'create', '--assignee-object-id', $groupId,
+                '--assignee-principal-type', 'Group', '--role', $role, '--scope', $scope)
+        } elseif ($assignments.Count -ne 1 -or $assignments[0].condition) {
+            throw 'An existing role assignment is conditional or ambiguous. Review it before continuing.'
+        }
+    }
+
+    $members = @(Invoke-AzJson -Arguments @('ad', 'group', 'member', 'list', '--group', $groupId))
+    $memberIds = @($members | ForEach-Object { $_.id })
+    if ($memberIds.Count -ne 5 -or @($expectedIds | Where-Object { $_ -notin $memberIds }).Count -gt 0) {
+        throw 'Group membership verification failed. Allow directory changes to propagate and rerun with -ReuseExisting.'
+    }
+    foreach ($role in @($ownerRole, $sandboxRole)) {
+        $assignments = @(Get-ExactRoleAssignments -Role $role)
+        if ($assignments.Count -ne 1 -or $assignments[0].condition) {
+            throw 'Role assignment verification failed. Allow propagation and rerun with -ReuseExisting.'
+        }
+    }
+    Write-Host "Setup complete. Azure Admin object ID: $groupId"
+    Write-Host "Credentials: $credentialsDir (reused users retain their existing passwords)."
+} catch {
+    Write-Warning 'Setup stopped. No resources were rolled back. Preserve any credential records and resolve the error before rerunning.'
+    throw
+} finally {
+    if ($requestFile -and (Test-Path -LiteralPath $requestFile)) { Remove-Item -LiteralPath $requestFile }
+}

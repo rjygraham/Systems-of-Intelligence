@@ -1,0 +1,162 @@
+# Procedure 2: Create team accounts and assign group access
+
+**Who does this:** The Team Lead or admin who created the Azure free account.
+
+**Before you start, make sure you have:**
+- The **Subscription ID** and **Directory (tenant) ID** recorded in Procedure 1.
+- Permission to create users and security groups in that tenant: **User Administrator** or **Global Administrator**.
+- Permission to assign Azure roles on the subscription: **Owner** or **Role Based Access Control Administrator**, plus permission to create a resource group. The account that created the trial normally has Owner on the subscription.
+- A password manager or another approved secure way to record and deliver initial credentials.
+- Access to the Azure portal at https://portal.azure.com.
+
+**Important:** Azure subscription roles and Microsoft Entra directory roles are separate. Subscription **Owner** does not by itself give permission to create Entra users. If a directory permission is missing, ask the tenant administrator; do not create a different tenant.
+
+**Account plan:** Create **five new member users** in the Entra tenant associated with the trial subscription. Allocate one account per participant; the Team Lead should use one of these accounts for Sandboxes. These users share the subscription and its free credit. They do not need separate trials. Do not use personal-account guest invitations for this flow.
+
+**Caution:** Keep the original trial-owner account for billing and subscription administration. Do not share that account. Give **Azure Admin** Owner only on **hack-rg**, not on the subscription. Within `hack-rg`, members can delete resources and grant access to others, including managed identities.
+
+## Prepare the CLI environment
+
+For the recommended scripted setup, install Docker Desktop with Linux containers, Visual Studio Code, and the [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers). Open this folder in VS Code, then run **Dev Containers: Reopen in Container** from the Command Palette.
+
+The `.devcontainer\devcontainer.json` configuration includes **Azure CLI**, **Bicep**, and **PowerShell**; `jq` and `openssl` are also available for the Bash script. Azure CLI's `az ad` commands manage Entra users and groups, so no separate Entra CLI is required. The container does not install Node.js or npm packages.
+
+Sign in inside the container; host Azure credentials are not mounted or copied. With `--use-device-code`, complete the sign-in and MFA in your host browser. Do not store passwords or tokens in the container configuration.
+
+## Run the team setup script (recommended)
+
+Run **one** of the scripts below instead of the manual provisioning steps in Parts A-D. Use the **original trial-owner account**, with the Azure and Entra permissions listed above. Supply the tenant and subscription IDs from Procedure 1. Replace `westus3` with a region that supports your planned services; check service availability and free-trial quotas first.
+
+| Version | Script |
+|---|---|
+| Bash | `scripts\bootstrap-team.sh` |
+| PowerShell | `scripts\bootstrap-team.ps1` |
+
+Open a terminal in the dev container at this folder's root. Sign in first, completing MFA, then run your chosen version.
+
+**Bash:**
+
+```shell
+az login --tenant "<tenant-id>" --use-device-code
+bash scripts/bootstrap-team.sh "<tenant-id>" "<subscription-id>" "westus3"
+```
+
+**PowerShell:**
+
+```powershell
+az login --tenant "<tenant-id>" --use-device-code
+pwsh -NoProfile -File ./scripts/bootstrap-team.ps1 -TenantId "<tenant-id>" -SubscriptionId "<subscription-id>" -Location "westus3"
+```
+
+Both versions discover the tenant's initial `onmicrosoft.com` domain, create **Azure Admin**, make the signed-in admin its group owner, create **hack-user01** through **hack-user05**, add them as members, create **hack-rg**, and assign **Owner** and **Container Apps SandboxGroup Data Owner** to the group at **hack-rg scope only**. They verify the subscription/tenant, group membership, and role assignments. They do not grant directory administrator roles, register resource providers, assign service-specific data roles, or remove old subscription-level assignments.
+
+The scripts display the target subscription and ask you to type its ID before making changes. `--yes` (Bash) or `-Yes` (PowerShell) skips that confirmation only; review the target first. Azure subscription ownership does not imply Entra administration rights, and the scripts cannot establish that the signed-in user was historically the trial's creator.
+
+**Credential handling:** Each run writes private, unencrypted JSON records under `$HOME/.hackathon-credentials/setup.*`, outside the workspace (directory mode `700`, file mode `600`). New users get distinct cryptographically generated initial passwords and must change them at first sign-in. Passwords are not printed or passed as CLI argument values. Import the records into your approved password manager, record each user's assigned participant, and remove the local copies after confirming the import. Do this before rebuilding the container: its home directory is not a permanent credential vault. Do not run with CLI debug logging or publish the credential files.
+
+**Reruns:** Existing `hack-rg` is reused only when its region matches. Existing groups or users require explicit `--reuse-existing` or `-ReuseExisting` after you verify they are the intended identities. Passwords on reused users are never reset or recovered; keep their original records. The scripts reject duplicate group names, unsupported user/group types, unexpected group members, and conditional role assignments that do not match this setup. Failures stop the script without rolling back resources. A `creation-pending` credential record means the request may have succeeded without a response; check Entra before rerunning. Preserve those records and resolve any permission or propagation errors first.
+
+**After a successful run:** Record the displayed **Azure Admin object ID** for Procedure 3, import the credential records into your password manager, and go directly to **Part E**. Do not repeat Parts A-D. If upgrading an earlier setup, remove the group's old subscription-wide Contributor assignment as described in Part D.
+
+## Part A: Select the subscription's tenant
+
+**Manual alternative:** Parts A-D are for teams not using the setup scripts. If a script completed successfully, skip to **Part E**.
+
+1. Sign in to https://portal.azure.com with the original admin account.
+2. Open **Subscriptions** and select the trial subscription. Confirm its **Subscription ID** and **Directory (tenant) ID**.
+3. Open **Microsoft Entra ID**. On **Overview**, confirm that the **Tenant ID** matches the subscription's directory ID. If needed, use **Directories + subscriptions** to switch directories.
+4. Record the tenant's primary domain, for example `<directory>.onmicrosoft.com`. Create all five accounts and the group below in this tenant, not in a separate tenant.
+
+## Part B: Create five member users and record credentials
+
+1. In **Microsoft Entra ID**, select **Users** > **New user** > **Create new user**.
+2. Enter a unique **User principal name**, for example `hack-user01`, and select the tenant's domain after `@`.
+3. Enter a **Display name**, for example `Hackathon User 01`. Keep **Account enabled** selected.
+4. Use **Auto-generate password**. Before leaving the page, securely record the full sign-in name and initial password in the password manager.
+5. On **Properties**, confirm that **User type** is **Member**. Require a password change at first sign-in if that option is shown.
+6. Select **Review + create**, then **Create**. Do not assign Microsoft Entra administrator roles to these users.
+7. Repeat for `hack-user02`, `hack-user03`, `hack-user04`, and `hack-user05`, each with a different generated password.
+8. In the secure credential record, map each account to its participant and include the tenant ID and subscription ID.
+
+Use this checklist in the password manager, not in a shared document or Git:
+
+| Account | Full sign-in name | Initial password | Assigned participant |
+|---|---|---|---|
+| 01 | `hack-user01@<directory>.onmicrosoft.com` | Store in this account's vault entry | Record in vault |
+| 02 | `hack-user02@<directory>.onmicrosoft.com` | Store in this account's vault entry | Record in vault |
+| 03 | `hack-user03@<directory>.onmicrosoft.com` | Store in this account's vault entry | Record in vault |
+| 04 | `hack-user04@<directory>.onmicrosoft.com` | Store in this account's vault entry | Record in vault |
+| 05 | `hack-user05@<directory>.onmicrosoft.com` | Store in this account's vault entry | Record in vault |
+
+**Result:** Five tenant-local member accounts exist. No invitation email or invitation acceptance is needed. An `onmicrosoft.com` sign-in name does not automatically include an email mailbox.
+
+## Part C: Create the Azure Admin security group
+
+1. In **Microsoft Entra ID**, select **Groups** > **All groups** > **New group**.
+2. Set **Group type** to **Security**.
+3. Set **Group name** to **Azure Admin** and **Membership type** to **Assigned**.
+4. Leave **Microsoft Entra roles can be assigned to the group** set to **No**, if shown. This group is for Azure resource access, not Entra directory administrator roles; a role-assignable group and premium licensing are not needed.
+5. Under **Owners**, select the admin account responsible for maintaining the group.
+6. Under **Members**, select all five new member users. An owner is not automatically a member.
+7. Select **Create**.
+8. Open the group. Confirm all five users appear under **Members**. Copy its **Object ID** and record it as `Azure Admin group object ID` for Procedure 3.
+
+**Result:** Team access can now be managed by adding or removing group members. The name **Azure Admin** grants no permissions on its own.
+
+## Part D: Create hack-rg, then assign Azure roles to the group
+
+Use the original admin account for these steps. Assign roles to **Azure Admin**, not separately to the five users.
+
+**Order matters:** Create **hack-rg** here before assigning its Owner and SandboxGroup Data Owner roles. Procedure 3 reuses this resource group; do not wait until Procedure 3 to create it.
+
+1. Choose a region that supports the services you plan to use in Procedure 3, including Sandboxes. Check availability and free-trial quotas. Open **Resource groups** > **Create**. Select the trial subscription, name the resource group **hack-rg**, and choose that region. Select **Review + create**, then **Create**, and wait for creation to finish. If it already exists, confirm its subscription and region instead.
+2. Open **Resource groups** > **hack-rg** > **Access control (IAM)** > **Add** > **Add role assignment**.
+3. Select **Owner** (under **Privileged administrator roles**, if shown), then **Next**.
+4. For **Assign access to**, select **User, group, or service principal**. Select **Select members**, search for **Azure Admin**, and select the group. Check its object ID if multiple results have the same name.
+5. Select **Select**. If an assignment conditions step appears, choose **Allow user to assign all roles (highly privileged)** so team members can create the managed-identity role assignments needed within `hack-rg`. Select **Review + assign** and confirm the assignment.
+6. Open **Resource groups** > **hack-rg** > **Access control (IAM)** and repeat the role-assignment steps for **Container Apps SandboxGroup Data Owner**, selecting **Azure Admin** as the member.
+7. Confirm these assignments on the respective **Role assignments** tabs:
+
+| Assignee | Role | Scope |
+|---|---|---|
+| Azure Admin | Owner | `hack-rg` resource group |
+| Azure Admin | Container Apps SandboxGroup Data Owner | `hack-rg` resource group |
+
+**Why two roles?** Owner lets members manage resources and create Azure RBAC role assignments at `hack-rg` or its child resources, including assignments to managed identities. Owner does not itself grant sandbox data access. All five members also need SandboxGroup Data Owner through the group; do not rely on an automatic role assignment to the person who creates a sandbox group.
+
+**Scope:** Both roles are assigned on `hack-rg`. Team members cannot use these assignments to manage access elsewhere in the subscription or administer Entra users and groups. Subscription-level tasks, such as resource-provider registration, remain with the original trial admin. If you followed an earlier version of this procedure, remove the group's subscription-wide Contributor assignment after verifying Owner access on `hack-rg`.
+
+As services are created in Procedure 3, any **Azure Admin** member can assign the additional human-access roles to the group on resources within `hack-rg`. Members can also grant each application's managed identity its own least-privilege roles on the resources it needs. Do not add application identities to this human admin group.
+
+## Part E: Deliver credentials and check access
+
+1. Securely give each participant only their assigned sign-in name and initial password, plus the tenant ID and subscription ID. Do not send all five passwords to the whole team.
+2. Each participant opens a private browser window, goes to https://portal.azure.com, and signs in with the new `onmicrosoft.com` account, not their personal account.
+3. Each participant changes the initial password when prompted and completes multifactor authentication (MFA) registration. Azure requires MFA for portal sign-ins and applicable CLI operations. Do not disable it.
+4. If the wrong directory is shown, use **Directories + subscriptions** to switch to the recorded tenant. Open **Subscriptions** and confirm the trial subscription is visible.
+5. In `hack-rg` > **Access control (IAM)** > **Check access**, the admin checks each member's access and confirms the two roles are inherited through **Azure Admin**.
+6. During the December 11 dry run, have each participant sign in to https://sandboxes.azure.com with their member account and create or use a sandbox in `hack-rg`, following the [portal quickstart](https://learn.microsoft.com/azure/container-apps/sandboxes-quickstart-portal).
+
+**Result:** Five member users receive access through one security group. The member-account/free-trial Sandboxes flow remains pending end-to-end confirmation in the dry run.
+
+## If you have a problem
+
+- If you cannot create users or the group, check your **Microsoft Entra directory role**, not just your subscription role.
+- If **Add role assignment** is unavailable, use an account with **Owner** or **Role Based Access Control Administrator** at that scope. Contributor is not sufficient.
+- If a participant cannot see the subscription or `hack-rg`, confirm their full sign-in name, tenant, group membership, and the group's Owner assignment on `hack-rg`. Check portal subscription filters. Allow time for access changes to propagate, then sign out and back in.
+- If sandbox operations return `403`, check the group's **Container Apps SandboxGroup Data Owner** assignment on `hack-rg` and confirm the sandbox group is in that resource group.
+- If a personal-account error appears, sign out and use the new member account. If the free-trial/member-account flow still fails, record the error without credentials and escalate to the event organizers.
+- If an initial password is lost, the admin resets that user's password and delivers the replacement securely. Do not share another user's account.
+
+## After the event
+
+Delete the Azure resources as described in Procedure 3. Deleting `hack-rg` also removes role assignments scoped to it and its child resources, but does not delete Entra users or the group. The directory admin must separately disable or delete the five temporary users and **Azure Admin** group when no longer needed. The subscription admin must also remove any leftover subscription-level assignments from earlier setup. Remove obsolete initial passwords from the vault; retain the original trial-owner account for billing cleanup.
+
+## More information
+
+- Create member users: https://learn.microsoft.com/entra/fundamentals/how-to-create-delete-users
+- Create security groups: https://learn.microsoft.com/entra/fundamentals/how-to-manage-groups
+- Assign Azure roles in the portal: https://learn.microsoft.com/azure/role-based-access-control/role-assignments-portal
+- Azure built-in roles: https://learn.microsoft.com/azure/role-based-access-control/built-in-roles
+- Switch directories: https://learn.microsoft.com/azure/azure-portal/set-preferences#switch-and-manage-directories
+- Mandatory MFA: https://learn.microsoft.com/entra/identity/authentication/concept-mandatory-multifactor-authentication

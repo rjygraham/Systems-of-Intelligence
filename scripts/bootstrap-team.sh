@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+set +x
+set -euo pipefail
+umask 077
+
+usage() {
+    echo "Usage: bash scripts/bootstrap-team.sh <tenant-id> <subscription-id> <region> [--reuse-existing] [--yes]"
+}
+
+fail() { echo "ERROR: $*" >&2; exit 1; }
+az_json() { az "$@" --only-show-errors --output json; }
+
+if [[ ${1:-} == --help ]]; then usage; exit 0; fi
+[[ $# -ge 3 ]] || { usage >&2; exit 1; }
+tenant_id=${1,,}
+subscription_id=${2,,}
+location=${3,,}
+shift 3
+reuse_existing=false
+yes=false
+for option in "$@"; do
+    case "$option" in
+        --reuse-existing) reuse_existing=true ;;
+        --yes) yes=true ;;
+        *) fail "Unknown option: $option" ;;
+    esac
+done
+guid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+[[ $tenant_id =~ $guid && $subscription_id =~ $guid ]] || fail "Tenant and subscription IDs must be GUIDs."
+[[ $location =~ ^[a-z][a-z0-9]+$ ]] || fail "Use an Azure region name such as westus3."
+[[ $(uname -s) == Linux ]] || fail "Run this script in the Linux dev container."
+for tool in az jq openssl; do command -v "$tool" >/dev/null || fail "Required tool is missing: $tool"; done
+
+request_file=
+credentials_dir=
+cleanup() { if [[ -n $request_file ]]; then rm -f -- "$request_file"; fi; }
+trap cleanup EXIT
+trap 'echo "ERROR: Setup stopped. No resources were rolled back. Preserve any credential records and resolve the error before rerunning." >&2' ERR
+
+az account set --subscription "$subscription_id" --only-show-errors
+account=$(az_json account show)
+jq -e --arg tenant "$tenant_id" --arg subscription "$subscription_id" \
+    '.tenantId == $tenant and .id == $subscription and .state == "Enabled" and .user.type == "user"' \
+    <<< "$account" >/dev/null || fail "Sign in as the original trial owner in the specified tenant and subscription."
+admin_id=$(az_json ad signed-in-user show | jq -er '.id')
+domains=$(az_json rest --method get --url 'https://graph.microsoft.com/v1.0/domains?$select=id,isInitial,isVerified')
+domain=$(jq -er '[.value[] | select(.isInitial == true and .isVerified == true)] |
+    if length == 1 then .[0].id else error("Expected one verified initial domain") end' <<< "$domains")
+[[ $domain =~ ^[A-Za-z0-9-]+\.onmicrosoft\.com$ ]] || fail "Expected an initial onmicrosoft.com domain."
+regions=$(az_json account list-locations)
+jq -e --arg location "$location" 'any(.[]; .name == $location)' <<< "$regions" >/dev/null ||
+    fail "The requested region is not available in this subscription."
+sandbox_roles=$(az_json role definition list --name "Container Apps SandboxGroup Data Owner")
+sandbox_role=$(jq -er 'if length == 1 then .[0].id else error("SandboxGroup Data Owner role is not available") end' <<< "$sandbox_roles")
+owner_role=8e3af657-a8ff-443c-a75c-2fe8c4bcb635
+scope="/subscriptions/$subscription_id/resourceGroups/hack-rg"
+
+groups=$(az_json ad group list --filter "displayName eq 'Azure Admin'")
+group_count=$(jq 'length' <<< "$groups")
+[[ $group_count -le 1 ]] || fail "Multiple groups named Azure Admin exist. Resolve the ambiguity first."
+group_id=
+if [[ $group_count == 1 ]]; then
+    $reuse_existing || fail "Azure Admin already exists. Verify its identity and use --reuse-existing to reuse it."
+    group_id=$(jq -er '.[0].id' <<< "$groups")
+    group=$(az_json rest --method get --url "https://graph.microsoft.com/v1.0/groups/$group_id?\$select=id,securityEnabled,mailEnabled,isAssignableToRole,groupTypes")
+    jq -e '.securityEnabled == true and .mailEnabled == false and
+        (.isAssignableToRole != true) and ((.groupTypes // []) | length == 0)' <<< "$group" >/dev/null ||
+        fail "Azure Admin must be an assigned-membership security group, not a directory-role-assignable group."
+fi
+
+declare -A existing_users
+expected_ids='[]'
+for number in 01 02 03 04 05; do
+    nickname="hack-user$number"
+    upn="$nickname@$domain"
+    users=$(az_json ad user list --filter "userPrincipalName eq '$upn'")
+    count=$(jq 'length' <<< "$users")
+    [[ $count -le 1 ]] || fail "Multiple users matched $upn."
+    if [[ $count == 1 ]]; then
+        $reuse_existing || fail "$upn already exists. Verify its identity and use --reuse-existing to reuse it."
+        user_id=$(jq -er '.[0].id' <<< "$users")
+        user=$(az_json rest --method get --url "https://graph.microsoft.com/v1.0/users/$user_id?\$select=id,userPrincipalName,userType,accountEnabled,creationType")
+        jq -e '.userType == "Member" and .accountEnabled == true and .creationType != "Invitation"' \
+            <<< "$user" >/dev/null || fail "$upn is not an enabled tenant-local member."
+        existing_users[$nickname]=$user
+        expected_ids=$(jq --arg id "$user_id" '. + [$id]' <<< "$expected_ids")
+    fi
+done
+if [[ -n $group_id ]]; then
+    members=$(az_json ad group member list --group "$group_id")
+    jq -e --argjson expected "$expected_ids" 'all(.[]; .id as $id | $expected | index($id) != null)' \
+        <<< "$members" >/dev/null || fail "Azure Admin contains members other than the five intended users. Review membership before granting Owner."
+fi
+group_exists=$(az_json group exists --name hack-rg)
+if [[ $group_exists == true ]]; then
+    resource_group=$(az_json group show --name hack-rg)
+    [[ $(jq -r '.location' <<< "$resource_group") == "$location" ]] ||
+        fail "hack-rg exists in a different region. Rerun with its existing region."
+fi
+
+echo "Tenant: $tenant_id; subscription: $subscription_id; region: $location"
+echo "Will provision Azure Admin, hack-user01 through hack-user05@$domain, and hack-rg."
+echo "Azure Admin will receive Owner and SandboxGroup Data Owner ONLY on $scope."
+if ! $yes; then
+    read -r -p "Type the subscription ID to continue: " confirmation
+    [[ ${confirmation,,} == "$subscription_id" ]] || fail "Confirmation did not match; nothing was provisioned."
+fi
+
+credentials_root="$HOME/.hackathon-credentials"
+[[ ! -L $credentials_root ]] || fail "The credential directory must not be a symbolic link."
+mkdir -p -- "$credentials_root"
+[[ -O $credentials_root ]] || fail "You must own the credential directory."
+chmod 700 "$credentials_root"
+credentials_dir=$(mktemp -d "$credentials_root/setup.XXXXXXXX")
+echo "Sensitive credential records: $credentials_dir"
+echo "Import these files into your approved password manager before rebuilding the container. Do not share the whole directory."
+
+if [[ -z $group_id ]]; then
+    group_id=$(az_json ad group create --display-name "Azure Admin" --mail-nickname AzureAdmin \
+        --description "Hackathon team resource access" | jq -er '.id')
+fi
+owners=$(az_json ad group owner list --group "$group_id")
+if ! jq -e --arg id "$admin_id" 'any(.[]; .id == $id)' <<< "$owners" >/dev/null; then
+    az_json ad group owner add --group "$group_id" --owner-object-id "$admin_id" >/dev/null
+fi
+
+expected_ids='[]'
+for number in 01 02 03 04 05; do
+    nickname="hack-user$number"
+    upn="$nickname@$domain"
+    record="$credentials_dir/$nickname.json"
+    if [[ -n ${existing_users[$nickname]:-} ]]; then
+        user_id=$(jq -er '.id' <<< "${existing_users[$nickname]}")
+        jq -n --arg tenant "$tenant_id" --arg subscription "$subscription_id" --arg upn "$upn" --arg id "$user_id" \
+            '{tenantId:$tenant,subscriptionId:$subscription,userPrincipalName:$upn,id:$id,status:"reused-password-unchanged"}' > "$record"
+    else
+        request_file=$(mktemp "$credentials_dir/request.XXXXXXXX")
+        openssl rand -base64 24 | jq -Rs --arg upn "$upn" --arg nickname "$nickname" --arg name "Hackathon User $number" \
+            '{accountEnabled:true,displayName:$name,mailNickname:$nickname,userPrincipalName:$upn,userType:"Member",
+              passwordProfile:{forceChangePasswordNextSignIn:true,password:("Aa1!" + rtrimstr("\n"))}}' > "$request_file"
+        # Persist the password before the request, in case the service accepts it but the response is lost.
+        jq --arg tenant "$tenant_id" --arg subscription "$subscription_id" \
+            '{tenantId:$tenant,subscriptionId:$subscription,userPrincipalName,initialPassword:.passwordProfile.password,status:"creation-pending"}' \
+            "$request_file" > "$record"
+        user_id=$(az_json rest --method post --url https://graph.microsoft.com/v1.0/users \
+            --headers Content-Type=application/json --body "@$request_file" | jq -er '.id')
+        rm -f -- "$request_file"
+        request_file=
+        jq --arg id "$user_id" '. + {id:$id,status:"created"}' "$record" > "$record.tmp"
+        mv -- "$record.tmp" "$record"
+    fi
+    expected_ids=$(jq --arg id "$user_id" '. + [$id]' <<< "$expected_ids")
+    is_member=$(az_json ad group member check --group "$group_id" --member-id "$user_id" | jq -er '.value | tostring')
+    if [[ $is_member != true ]]; then
+        az_json ad group member add --group "$group_id" --member-id "$user_id" >/dev/null
+    fi
+    echo "Ready: $upn"
+done
+
+if [[ $group_exists != true ]]; then
+    az_json group create --name hack-rg --location "$location" >/dev/null
+fi
+
+ensure_role() {
+    local role=$1 assignments matches count
+    assignments=$(az_json role assignment list --scope "$scope" --assignee-object-id "$group_id" \
+        --fill-principal-name false --fill-role-definition-name false)
+    matches=$(jq --arg scope "$scope" --arg principal "$group_id" --arg role "${role##*/}" \
+        '[.[] | select((.scope | ascii_downcase) == ($scope | ascii_downcase) and
+          .principalId == $principal and (.roleDefinitionId | split("/")[-1]) == $role)]' <<< "$assignments")
+    count=$(jq 'length' <<< "$matches")
+    if [[ $count == 0 ]]; then
+        az_json role assignment create --assignee-object-id "$group_id" --assignee-principal-type Group \
+            --role "$role" --scope "$scope" >/dev/null
+    else
+        jq -e 'length == 1 and (.[0].condition // "") == ""' <<< "$matches" >/dev/null ||
+            fail "An existing role assignment is conditional or ambiguous. Review it before continuing."
+    fi
+}
+ensure_role "$owner_role"
+ensure_role "$sandbox_role"
+
+members=$(az_json ad group member list --group "$group_id")
+jq -e --argjson expected "$expected_ids" '([.[].id] | sort) == ($expected | sort)' <<< "$members" >/dev/null ||
+    fail "Group membership verification failed. Allow directory changes to propagate and rerun with --reuse-existing."
+assignments=$(az_json role assignment list --scope "$scope" --assignee-object-id "$group_id" \
+    --fill-principal-name false --fill-role-definition-name false)
+for role in "$owner_role" "${sandbox_role##*/}"; do
+    jq -e --arg scope "$scope" --arg principal "$group_id" --arg role "$role" \
+        'any(.[]; (.scope | ascii_downcase) == ($scope | ascii_downcase) and .principalId == $principal and
+          (.roleDefinitionId | split("/")[-1]) == $role and (.condition // "") == "")' <<< "$assignments" >/dev/null ||
+        fail "Role assignment verification failed. Allow propagation and rerun with --reuse-existing."
+done
+echo "Setup complete. Azure Admin object ID: $group_id"
+echo "Credentials: $credentials_dir (reused users retain their existing passwords)."
