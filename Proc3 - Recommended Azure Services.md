@@ -4,7 +4,7 @@ We encourage you to use the following services to host your agent swarm. Create 
 
 ## Use the prepared CLI environment
 
-Use the Linux dev container from **Procedure 2: Prepare the CLI environment** for the CLI commands below. It includes Azure CLI, Bicep, and PowerShell. If you used the manual portal alternative, follow that environment setup before running CLI commands.
+Use a local Azure CLI installation or the optional Linux dev container from **Procedure 2: Prepare the CLI environment** for the CLI commands below. The container includes Azure CLI, Bicep, and PowerShell, but is not required. If you used the manual portal alternative, choose one of those CLI environments before running commands.
 
 The original trial owner runs `scripts\bootstrap-team.sh` or `scripts\bootstrap-team.ps1` **once for the team**, following Procedure 2. Participants do not each rerun a bootstrap script. Continue here using your assigned member account for service setup; keep the original trial-owner account for subscription-level tasks.
 

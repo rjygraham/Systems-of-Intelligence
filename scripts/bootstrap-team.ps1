@@ -12,8 +12,44 @@ Set-PSDebug -Off
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-if (-not $IsLinux) { throw 'Run this script with PowerShell in the Linux dev container.' }
 if (-not (Get-Command az -ErrorAction SilentlyContinue)) { throw 'Azure CLI is required.' }
+
+function New-PrivateDirectory {
+    param([string]$Path)
+    if ($IsWindows) {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetOwner($identity)
+        $acl.SetAccessRuleProtection($true, $false)
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $identity, [Security.AccessControl.FileSystemRights]::FullControl,
+            [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',
+            [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)
+        $acl.AddAccessRule($rule)
+        $directory = [IO.DirectoryInfo]::new($Path)
+        if ($directory.Exists) {
+            if (($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw 'The credential directory must not be a symbolic link or junction.'
+            }
+            $existingAcl = Get-Acl -LiteralPath $Path
+            if ($existingAcl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $identity) {
+                throw 'You must own the credential directory.'
+            }
+            $existingAcl.SetAccessRuleProtection($true, $false)
+            foreach ($existingRule in @($existingAcl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
+                $existingAcl.RemoveAccessRuleSpecific($existingRule)
+            }
+            $existingAcl.AddAccessRule($rule)
+            [IO.FileSystemAclExtensions]::SetAccessControl($directory, $existingAcl)
+        } else {
+            [IO.FileSystemAclExtensions]::Create($directory, $acl)
+        }
+    } else {
+        $mode = [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute
+        $null = [IO.Directory]::CreateDirectory($Path, $mode)
+        [IO.File]::SetUnixFileMode($Path, $mode)
+    }
+}
 
 function Invoke-AzJson {
     param([string[]]$Arguments)
@@ -29,7 +65,9 @@ function Write-PrivateJson {
     $temporaryPath = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
     try {
         $Value | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $temporaryPath -Encoding utf8NoBOM
-        [IO.File]::SetUnixFileMode($temporaryPath, [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite)
+        if (-not $IsWindows) {
+            [IO.File]::SetUnixFileMode($temporaryPath, [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite)
+        }
         [IO.File]::Move($temporaryPath, $Path, $true)
     } finally {
         if (Test-Path -LiteralPath $temporaryPath) { Remove-Item -LiteralPath $temporaryPath }
@@ -45,12 +83,28 @@ function Get-ExactRoleAssignments {
             ($_.roleDefinitionId -split '/')[-1] -eq $roleId }
 }
 
+function Test-RoleAssignmentCondition {
+    param([object]$Assignment)
+    $condition = $Assignment.PSObject.Properties['condition']
+    return $null -ne $condition -and -not [string]::IsNullOrEmpty([string]$condition.Value)
+}
+
 $tenant = $TenantId.ToString()
 $subscription = $SubscriptionId.ToString()
 $Location = $Location.ToLowerInvariant()
 $requestFile = $null
 $credentialsDir = $null
 try {
+    $windowsAzureCliFromWsl = $false
+    if (-not $IsWindows -and (Get-Command wslpath -ErrorAction SilentlyContinue)) {
+        $cliVersion = & az --version
+        if ($LASTEXITCODE -ne 0) { throw 'Could not determine the Azure CLI runtime.' }
+        $windowsAzureCliFromWsl = ($cliVersion -join "`n") -match '(?m)^Python \(Windows\)'
+        if ($windowsAzureCliFromWsl) {
+            Write-Host 'Using Windows Azure CLI from WSL; request-file paths will be converted for Windows.'
+        }
+    }
+
     $null = Invoke-AzJson -Arguments @('account', 'set', '--subscription', $subscription)
     $account = Invoke-AzJson -Arguments @('account', 'show')
     if ($account.tenantId -ne $tenant -or $account.id -ne $subscription -or
@@ -120,21 +174,15 @@ try {
     Write-Host "Tenant: $tenant; subscription: $subscription; region: $Location"
     Write-Host "Will provision Azure Admin, hack-user01 through hack-user05@$domain, and hack-rg."
     Write-Host "Azure Admin will receive Owner and SandboxGroup Data Owner ONLY on $scope."
-    if (-not $Yes -and (Read-Host 'Type the subscription ID to continue') -ne $subscription) {
-        throw 'Confirmation did not match; nothing was provisioned.'
-    }
-
     $credentialsRoot = Join-Path $HOME '.hackathon-credentials'
     if ((Test-Path -LiteralPath $credentialsRoot) -and (Get-Item -LiteralPath $credentialsRoot -Force).LinkType) {
         throw 'The credential directory must not be a symbolic link.'
     }
-    $directoryMode = [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute
-    $null = [IO.Directory]::CreateDirectory($credentialsRoot, $directoryMode)
-    [IO.File]::SetUnixFileMode($credentialsRoot, $directoryMode)
+    New-PrivateDirectory -Path $credentialsRoot
     $credentialsDir = Join-Path $credentialsRoot "setup.$([guid]::NewGuid().ToString('N'))"
-    $null = [IO.Directory]::CreateDirectory($credentialsDir, $directoryMode)
+    New-PrivateDirectory -Path $credentialsDir
     Write-Host "Sensitive credential records: $credentialsDir"
-    Write-Host 'Import these files into your approved password manager before rebuilding the container. Do not share the whole directory.'
+    Write-Host 'Import these files into your approved password manager. Container users: do this before rebuilding. Do not share the whole directory.'
 
     if (-not $groupId) {
         $group = Invoke-AzJson -Arguments @('ad', 'group', 'create', '--display-name', 'Azure Admin',
@@ -170,8 +218,16 @@ try {
             $record.initialPassword = $password
             $record.status = 'creation-pending'
             Write-PrivateJson -Path $recordPath -Value $record
+            $requestBodyPath = $requestFile
+            if ($windowsAzureCliFromWsl) {
+                $convertedPath = & wslpath -w $requestFile
+                if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($convertedPath -join "`n"))) {
+                    throw 'Could not convert the request-file path for Windows Azure CLI.'
+                }
+                $requestBodyPath = ($convertedPath -join "`n").TrimEnd("`r", "`n")
+            }
             $user = Invoke-AzJson -Arguments @('rest', '--method', 'post', '--url', 'https://graph.microsoft.com/v1.0/users',
-                '--headers', 'Content-Type=application/json', '--body', "@$requestFile")
+                '--headers', 'Content-Type=application/json', '--body', "@$requestBodyPath")
             $userId = $user.id
             Remove-Item -LiteralPath $requestFile
             $requestFile = $null
@@ -197,7 +253,7 @@ try {
         if ($assignments.Count -eq 0) {
             $null = Invoke-AzJson -Arguments @('role', 'assignment', 'create', '--assignee-object-id', $groupId,
                 '--assignee-principal-type', 'Group', '--role', $role, '--scope', $scope)
-        } elseif ($assignments.Count -ne 1 -or $assignments[0].condition) {
+        } elseif ($assignments.Count -ne 1 -or (Test-RoleAssignmentCondition -Assignment $assignments[0])) {
             throw 'An existing role assignment is conditional or ambiguous. Review it before continuing.'
         }
     }
@@ -209,7 +265,7 @@ try {
     }
     foreach ($role in @($ownerRole, $sandboxRole)) {
         $assignments = @(Get-ExactRoleAssignments -Role $role)
-        if ($assignments.Count -ne 1 -or $assignments[0].condition) {
+        if ($assignments.Count -ne 1 -or (Test-RoleAssignmentCondition -Assignment $assignments[0])) {
             throw 'Role assignment verification failed. Allow propagation and rerun with -ReuseExisting.'
         }
     }

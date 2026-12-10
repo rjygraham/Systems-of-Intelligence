@@ -12,23 +12,45 @@ az_json() { az "$@" --only-show-errors --output json; }
 
 if [[ ${1:-} == --help ]]; then usage; exit 0; fi
 [[ $# -ge 3 ]] || { usage >&2; exit 1; }
+
+# Git Bash chmod does not enforce private Windows ACLs; use the sibling implementation.
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        command -v pwsh >/dev/null || fail "Git Bash requires PowerShell 7.3+ (pwsh) for Windows-safe credential storage."
+        command -v cygpath >/dev/null || fail "Git Bash requires cygpath to locate the PowerShell script."
+        script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+        powershell_args=(-NoProfile -File "$(cygpath -w "$script_dir/bootstrap-team.ps1")"
+            -TenantId "$1" -SubscriptionId "$2" -Location "$3")
+        shift 3
+        for option in "$@"; do
+            case "$option" in
+                --reuse-existing) powershell_args+=(-ReuseExisting) ;;
+                --yes) powershell_args+=(-Yes) ;;
+                *) fail "Unknown option: $option" ;;
+            esac
+        done
+        exec pwsh "${powershell_args[@]}"
+        ;;
+    Linux|Darwin) ;;
+    *) fail "Use Linux, macOS, WSL, or Git Bash on Windows." ;;
+esac
+(( BASH_VERSINFO[0] >= 4 )) || fail "Bash 4+ is required. On macOS, install a current Bash or use the PowerShell script."
+
 tenant_id=${1,,}
 subscription_id=${2,,}
 location=${3,,}
 shift 3
 reuse_existing=false
-yes=false
 for option in "$@"; do
     case "$option" in
         --reuse-existing) reuse_existing=true ;;
-        --yes) yes=true ;;
+        --yes) : ;;
         *) fail "Unknown option: $option" ;;
     esac
 done
 guid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 [[ $tenant_id =~ $guid && $subscription_id =~ $guid ]] || fail "Tenant and subscription IDs must be GUIDs."
 [[ $location =~ ^[a-z][a-z0-9]+$ ]] || fail "Use an Azure region name such as westus3."
-[[ $(uname -s) == Linux ]] || fail "Run this script in the Linux dev container."
 for tool in az jq openssl; do command -v "$tool" >/dev/null || fail "Required tool is missing: $tool"; done
 
 request_file=
@@ -36,6 +58,15 @@ credentials_dir=
 cleanup() { if [[ -n $request_file ]]; then rm -f -- "$request_file"; fi; }
 trap cleanup EXIT
 trap 'echo "ERROR: Setup stopped. No resources were rolled back. Preserve any credential records and resolve the error before rerunning." >&2' ERR
+
+windows_azure_cli=false
+if command -v wslpath >/dev/null; then
+    cli_version=$(az --version)
+    if [[ $cli_version == *"Python (Windows)"* ]]; then
+        windows_azure_cli=true
+        echo "Using Windows Azure CLI from WSL; request-file paths will be converted for Windows."
+    fi
+fi
 
 az account set --subscription "$subscription_id" --only-show-errors
 account=$(az_json account show)
@@ -101,11 +132,6 @@ fi
 echo "Tenant: $tenant_id; subscription: $subscription_id; region: $location"
 echo "Will provision Azure Admin, hack-user01 through hack-user05@$domain, and hack-rg."
 echo "Azure Admin will receive Owner and SandboxGroup Data Owner ONLY on $scope."
-if ! $yes; then
-    read -r -p "Type the subscription ID to continue: " confirmation
-    [[ ${confirmation,,} == "$subscription_id" ]] || fail "Confirmation did not match; nothing was provisioned."
-fi
-
 credentials_root="$HOME/.hackathon-credentials"
 [[ ! -L $credentials_root ]] || fail "The credential directory must not be a symbolic link."
 mkdir -p -- "$credentials_root"
@@ -113,7 +139,7 @@ mkdir -p -- "$credentials_root"
 chmod 700 "$credentials_root"
 credentials_dir=$(mktemp -d "$credentials_root/setup.XXXXXXXX")
 echo "Sensitive credential records: $credentials_dir"
-echo "Import these files into your approved password manager before rebuilding the container. Do not share the whole directory."
+echo "Import these files into your approved password manager. Container users: do this before rebuilding. Do not share the whole directory."
 
 if [[ -z $group_id ]]; then
     group_id=$(az_json ad group create --display-name "Azure Admin" --mail-nickname AzureAdmin \
@@ -142,8 +168,12 @@ for number in 01 02 03 04 05; do
         jq --arg tenant "$tenant_id" --arg subscription "$subscription_id" \
             '{tenantId:$tenant,subscriptionId:$subscription,userPrincipalName,initialPassword:.passwordProfile.password,status:"creation-pending"}' \
             "$request_file" > "$record"
+        request_body_path=$request_file
+        if $windows_azure_cli; then
+            request_body_path=$(wslpath -w "$request_file")
+        fi
         user_id=$(az_json rest --method post --url https://graph.microsoft.com/v1.0/users \
-            --headers Content-Type=application/json --body "@$request_file" | jq -er '.id')
+            --headers Content-Type=application/json --body "@$request_body_path" | jq -er '.id')
         rm -f -- "$request_file"
         request_file=
         jq --arg id "$user_id" '. + {id:$id,status:"created"}' "$record" > "$record.tmp"

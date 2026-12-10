@@ -1,0 +1,202 @@
+#requires -Version 7.3
+param([switch]$SimulateWindowsCli)
+
+$ErrorActionPreference = 'Stop'
+$scriptPath = Join-Path $PSScriptRoot '..\bootstrap-team.ps1'
+$testRoot = Join-Path ([IO.Path]::GetTempPath()) "bootstrap tests $([guid]::NewGuid().ToString('N'))"
+$null = New-Item -ItemType Directory -Path $testRoot
+$originalHome = $HOME
+Set-Variable -Name HOME -Value $testRoot -Scope Script -Force
+$tenant = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+$subscription = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+$sandboxRole = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+$state = @{ group = $null; users = @(); members = @(); owners = @(); roles = @(); resourceGroup = $null
+    creates = 0; pathConversions = 0 }
+$windowsPathPrefix = '\\wsl.localhost\MockDistro'
+
+function Assert-True {
+    param([bool]$Condition, [string]$Message)
+    if (-not $Condition) { throw $Message }
+}
+
+function Read-Host { throw 'The setup script must not prompt for an already supplied subscription ID.' }
+
+if (-not $IsWindows) {
+    function wslpath {
+        $option = $args[0]
+        $path = $args[1]
+        Assert-True ($option -eq '-w' -and $SimulateWindowsCli) 'Unexpected Windows path conversion for native Linux Azure CLI.'
+        $global:LASTEXITCODE = 0
+        $state.pathConversions++
+        return $windowsPathPrefix + $path.Replace('/', '\')
+    }
+}
+
+function Assert-PrivatePath {
+    param([string]$Path, [switch]$Directory)
+    if ($IsWindows) {
+        $acl = Get-Acl -LiteralPath $Path
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        Assert-True ($rules.Count -gt 0) "Missing credential ACL: $Path"
+        foreach ($rule in $rules) {
+            Assert-True ($rule.IdentityReference -eq $sid -and $rule.AccessControlType -eq 'Allow') "Unexpected credential ACL: $Path"
+        }
+        if ($Directory) { Assert-True $acl.AreAccessRulesProtected "Directory inherits external permissions: $Path" }
+    } else {
+        $mode = [IO.File]::GetUnixFileMode($Path)
+        $expected = [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite
+        if ($Directory) { $expected = $expected -bor [IO.UnixFileMode]::UserExecute }
+        Assert-True ($mode -eq $expected) "Unexpected credential mode: $Path"
+    }
+}
+
+# All Azure operations are mocked. These tests never use the installed Azure CLI or sign-in.
+function az {
+    $a = $args
+    $global:LASTEXITCODE = 0
+    if ($a[0] -eq '--version') {
+        if ($SimulateWindowsCli) { 'Python (Windows) 3.14.10' } else { 'Python (Linux) 3.14.10' }
+        return
+    }
+    function Value([string]$Name) { $a[[Array]::IndexOf($a, $Name) + 1] }
+    $result = switch (($a | Select-Object -First 3) -join ' ') {
+        'account set --subscription' { break }
+        'account show --only-show-errors' {
+            @{ tenantId = $tenant; id = $subscription; state = 'Enabled'; user = @{ type = 'user' } }; break
+        }
+        'ad signed-in-user show' { @{ id = 'admin' }; break }
+        'account list-locations --only-show-errors' { ,@(@{ name = 'westus3' }); break }
+        'role definition list' { ,@(@{ id = $sandboxRole }); break }
+        'ad group list' { ,@($state.group | Where-Object { $null -ne $_ }); break }
+        'ad user list' {
+            $upn = (Value '--filter').Split("'")[1]
+            ,@($state.users | Where-Object userPrincipalName -EQ $upn); break
+        }
+        'group exists --name' { $null -ne $state.resourceGroup; break }
+        'group show --name' { $state.resourceGroup; break }
+        'group create --name' {
+            $state.resourceGroup = @{ location = Value '--location' }
+            $state.resourceGroup; break
+        }
+        'ad group create' {
+            $state.group = @{ id = 'group'; securityEnabled = $true; mailEnabled = $false
+                isAssignableToRole = $false; groupTypes = @() }
+            $state.group; break
+        }
+        'ad group owner' {
+            switch ($a[3]) {
+                'list' { ,@($state.owners | ForEach-Object { @{ id = $_ } }) }
+                'add' { $state.owners += Value '--owner-object-id' }
+                default { throw 'Unexpected owner operation.' }
+            }; break
+        }
+        'ad group member' {
+            switch ($a[3]) {
+                'list' { ,@($state.members | ForEach-Object { @{ id = $_ } }) }
+                'check' { @{ value = (Value '--member-id') -in $state.members } }
+                'add' { $state.members += Value '--member-id' }
+                default { throw 'Unexpected membership operation.' }
+            }; break
+        }
+        'role assignment list' { ,@($state.roles); break }
+        'role assignment create' {
+            Assert-True ((Value '--scope') -eq "/subscriptions/$subscription/resourceGroups/hack-rg") 'Incorrect role scope.'
+            Assert-True ((Value '--assignee-object-id') -eq 'group') 'Incorrect role assignee.'
+            Assert-True ($state.members.Count -eq 5 -and $null -ne $state.resourceGroup) 'Role created before prerequisites.'
+            $state.roles += @{ roleDefinitionId = Value '--role'; scope = Value '--scope'; principalId = 'group' }
+            break
+        }
+        'rest --method get' {
+            $url = Value '--url'
+            if ($url -like '*/domains?*') {
+                @{ value = @(@{ id = 'hacktest.onmicrosoft.com'; isInitial = $true; isVerified = $true }) }
+            } elseif ($url -like '*/groups/*') {
+                $state.group
+            } elseif ($url -like '*/users/*') {
+                $id = ($url.Split('?')[0] -split '/')[-1]
+                $state.users | Where-Object id -EQ $id
+            } else { throw "Unexpected URL: $url" }
+            break
+        }
+        'rest --method post' {
+            $requestPath = (Value '--body').Substring(1)
+            if ($SimulateWindowsCli -and -not $IsWindows) {
+                Assert-True ($requestPath.StartsWith($windowsPathPrefix)) 'Windows Azure CLI received a Linux request-file path.'
+                $requestPath = $requestPath.Substring($windowsPathPrefix.Length).Replace('\', '/')
+            }
+            Assert-PrivatePath -Path $requestPath
+            Assert-PrivatePath -Path (Split-Path $requestPath) -Directory
+            $body = Get-Content -LiteralPath $requestPath -Raw | ConvertFrom-Json
+            Assert-True $body.passwordProfile.forceChangePasswordNextSignIn 'Password change was not required.'
+            Assert-True ($body.passwordProfile.password.Length -ge 32) 'Password is too short.'
+            Assert-True ($body.userType -eq 'Member') 'Incorrect user type.'
+            $state.creates++
+            $user = @{ id = "user-$($state.creates)"; userPrincipalName = $body.userPrincipalName
+                userType = 'Member'; accountEnabled = $true; creationType = $null }
+            $state.users += $user
+            $user; break
+        }
+        default { throw "Unexpected Azure CLI call: $($a -join ' ')" }
+    }
+    if ($null -ne $result) { ConvertTo-Json -InputObject $result -Depth 10 -Compress }
+}
+
+try {
+    $output = & $scriptPath -TenantId $tenant -SubscriptionId $subscription -Location westus3 6>&1 | Out-String
+    Assert-True ($state.users.Count -eq 5 -and $state.members.Count -eq 5 -and $state.roles.Count -eq 2) 'Provisioning was incomplete.'
+    $root = Join-Path $HOME '.hackathon-credentials'
+    Assert-PrivatePath -Path $root -Directory
+    $directories = @(Get-ChildItem -LiteralPath $root -Directory)
+    Assert-True ($directories.Count -eq 1) 'Expected one credential directory.'
+    Assert-PrivatePath -Path $directories[0].FullName -Directory
+    $files = @(Get-ChildItem -LiteralPath $directories[0].FullName -File)
+    Assert-True ($files.Count -eq 5) 'Expected five credential files and no request files.'
+    $passwords = foreach ($file in $files) {
+        Assert-PrivatePath -Path $file.FullName
+        $record = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+        Assert-True (-not $output.Contains($record.initialPassword)) 'Password leaked into output.'
+        $record.initialPassword
+    }
+    Assert-True (@($passwords | Select-Object -Unique).Count -eq 5) 'Passwords were not unique.'
+    $expectedConversions = if ($SimulateWindowsCli -and -not $IsWindows) { 5 } else { 0 }
+    Assert-True ($state.pathConversions -eq $expectedConversions) 'Incorrect number of request-file path conversions.'
+
+    $null = & $scriptPath -TenantId $tenant -SubscriptionId $subscription -Location westus3 -ReuseExisting 6>&1
+    Assert-True ($state.creates -eq 5 -and $state.roles.Count -eq 2) 'Rerun recreated users or assignments.'
+    foreach ($condition in @($null, '')) {
+        foreach ($role in $state.roles) { $role.condition = $condition }
+        $null = & $scriptPath -TenantId $tenant -SubscriptionId $subscription -Location westus3 -ReuseExisting 6>&1
+        Assert-True ($state.creates -eq 5 -and $state.roles.Count -eq 2) 'Unconditional assignments were recreated.'
+    }
+    $state.roles[0].condition = 'restricted'
+    $rejected = $false
+    try {
+        $null = & $scriptPath -TenantId $tenant -SubscriptionId $subscription -Location westus3 -ReuseExisting 6>&1 3>$null
+    } catch {
+        if ($_.Exception.Message -notlike '*conditional or ambiguous*') { throw }
+        $rejected = $true
+    }
+    Assert-True $rejected 'An existing conditional role assignment was accepted.'
+    Write-Host 'PASS: Missing, null, and empty role conditions accepted; nonempty conditions rejected; no subscription prompt.'
+    Write-Host "PASS: PowerShell on $([Runtime.InteropServices.RuntimeInformation]::OSDescription): fresh setup, private credentials, paths with spaces, and reuse without password resets."
+    if ($SimulateWindowsCli) { Write-Host 'PASS: WSL with Windows Azure CLI uses converted UNC paths for all five JSON request files.' }
+
+    if ($IsWindows -and (Get-Command bash -ErrorAction SilentlyContinue)) {
+        $shimDirectory = Join-Path $testRoot 'mock commands'
+        $null = New-Item -ItemType Directory -Path $shimDirectory
+        [IO.File]::WriteAllText((Join-Path $shimDirectory 'pwsh'), "#!/usr/bin/env bash`nprintf '%s\n' `"`$@`"`n")
+        $bashScript = Join-Path $PSScriptRoot '..\bootstrap-team.sh'
+        $forwarded = & bash -c 'export PATH="$(cygpath -u "$1"):$PATH"; bash "$(cygpath -u "$2")" "$3" "$4" westus3 --reuse-existing --yes' `
+            test $shimDirectory $bashScript $tenant $subscription
+        Assert-True ($LASTEXITCODE -eq 0) 'Git Bash forwarding failed.'
+        Assert-True ($forwarded[0] -eq '-NoProfile' -and $forwarded[1] -eq '-File') 'Git Bash did not invoke the PowerShell script.'
+        Assert-True ($forwarded[2] -like '*\bootstrap-team.ps1') 'Incorrect PowerShell script path.'
+        Assert-True ($forwarded[4] -eq $tenant -and $forwarded[6] -eq $subscription -and
+            $forwarded[8] -eq 'westus3' -and $forwarded[9] -eq '-ReuseExisting' -and $forwarded[10] -eq '-Yes') 'Git Bash arguments were not preserved.'
+        Write-Host 'PASS: Native Git Bash forwards paths and options to the Windows-safe PowerShell implementation.'
+    }
+} finally {
+    Set-Variable -Name HOME -Value $originalHome -Scope Script -Force
+    Remove-Item -LiteralPath $testRoot -Recurse -Force
+}
