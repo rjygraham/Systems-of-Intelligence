@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][guid]$TenantId,
     [Parameter(Mandatory)][guid]$SubscriptionId,
     [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z][a-zA-Z0-9]+$')][string]$Location,
+    # Legacy switches have no effect; resource creation uses existence checks.
     [switch]$ReuseExisting,
     [switch]$Yes
 )
@@ -132,7 +133,6 @@ try {
     if ($groups.Count -gt 1) { throw 'Multiple groups named Azure Admin exist. Resolve the ambiguity first.' }
     $groupId = $null
     if ($groups.Count -eq 1) {
-        if (-not $ReuseExisting) { throw 'Azure Admin already exists. Verify its identity and use -ReuseExisting to reuse it.' }
         $groupId = $groups[0].id
         $group = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url',
             "https://graph.microsoft.com/v1.0/groups/${groupId}?`$select=id,securityEnabled,mailEnabled,isAssignableToRole,groupTypes")
@@ -149,7 +149,6 @@ try {
         $users = @(Invoke-AzJson -Arguments @('ad', 'user', 'list', '--filter', "userPrincipalName eq '$upn'"))
         if ($users.Count -gt 1) { throw "Multiple users matched $upn." }
         if ($users.Count -eq 1) {
-            if (-not $ReuseExisting) { throw "$upn already exists. Verify its identity and use -ReuseExisting to reuse it." }
             $userId = $users[0].id
             $user = Invoke-AzJson -Arguments @('rest', '--method', 'get', '--url',
                 "https://graph.microsoft.com/v1.0/users/${userId}?`$select=id,userPrincipalName,userType,accountEnabled,creationType")
@@ -175,58 +174,68 @@ try {
     Write-Host "Tenant: $tenant; subscription: $subscription; region: $Location"
     Write-Host "Will provision Azure Admin, hack-user01 through hack-user05@$domain, and hack-rg."
     Write-Host "Azure Admin will receive Owner and SandboxGroup Data Owner ONLY on $scope."
-    Write-Host 'Checking subscription resource providers. Registration can take several minutes per provider.'
+    Write-Host 'Checking subscription resource providers. Registration requests will not block setup.'
+    $providerRegistrationPending = $false
     foreach ($namespace in $providerNamespaces) {
         $provider = Invoke-AzJson -Arguments @('provider', 'show', '--namespace', $namespace, '--subscription', $subscription)
         if ($provider.registrationState -eq 'Registered') {
             Write-Host "Already registered: $namespace"
             continue
         }
-        Write-Host "Registering $namespace on subscription $subscription (current state: $($provider.registrationState))..."
+        if ($provider.registrationState -eq 'Registering') {
+            $providerRegistrationPending = $true
+            Write-Host "Registration already in progress: $namespace; skipping request."
+            continue
+        }
+        Write-Host "Requesting registration for $namespace on subscription $subscription (current state: $($provider.registrationState))..."
         try {
-            $null = Invoke-AzJson -Arguments @('provider', 'register', '--namespace', $namespace, '--subscription', $subscription, '--wait')
+            $null = Invoke-AzJson -Arguments @('provider', 'register', '--namespace', $namespace, '--subscription', $subscription)
         } catch {
             throw "Resource provider $namespace registration failed. Check subscription-level registration permissions and service availability, then rerun. $($_.Exception.Message)"
         }
-        $provider = Invoke-AzJson -Arguments @('provider', 'show', '--namespace', $namespace, '--subscription', $subscription)
-        if ($provider.registrationState -ne 'Registered') {
-            throw "Resource provider $namespace is $($provider.registrationState), not Registered. Resolve registration before rerunning."
-        }
-        Write-Host "Registered: $namespace"
+        $providerRegistrationPending = $true
+        Write-Host "Registration requested: $namespace (not waiting for completion)."
+    }
+    if ($providerRegistrationPending) {
+        Write-Host 'Provider registration may still be in progress. Confirm Registered status before deploying services.'
     }
 
-    $credentialsRoot = Join-Path $HOME '.hackathon-credentials'
-    if ((Test-Path -LiteralPath $credentialsRoot) -and (Get-Item -LiteralPath $credentialsRoot -Force).LinkType) {
-        throw 'The credential directory must not be a symbolic link.'
+    if ($existingUsers.Count -lt 5) {
+        $credentialsRoot = Join-Path $HOME '.hackathon-credentials'
+        if ((Test-Path -LiteralPath $credentialsRoot) -and (Get-Item -LiteralPath $credentialsRoot -Force).LinkType) {
+            throw 'The credential directory must not be a symbolic link.'
+        }
+        New-PrivateDirectory -Path $credentialsRoot
+        $credentialsDir = Join-Path $credentialsRoot "setup.$([guid]::NewGuid().ToString('N'))"
+        New-PrivateDirectory -Path $credentialsDir
+        Write-Host "Sensitive credential records: $credentialsDir"
+        Write-Host 'Import these files into your approved password manager. Container users: do this before rebuilding. Do not share the whole directory.'
     }
-    New-PrivateDirectory -Path $credentialsRoot
-    $credentialsDir = Join-Path $credentialsRoot "setup.$([guid]::NewGuid().ToString('N'))"
-    New-PrivateDirectory -Path $credentialsDir
-    Write-Host "Sensitive credential records: $credentialsDir"
-    Write-Host 'Import these files into your approved password manager. Container users: do this before rebuilding. Do not share the whole directory.'
 
     if (-not $groupId) {
         $group = Invoke-AzJson -Arguments @('ad', 'group', 'create', '--display-name', 'Azure Admin',
             '--mail-nickname', 'AzureAdmin', '--description', 'Hackathon team resource access')
         $groupId = $group.id
+    } else {
+        Write-Host 'Azure Admin already exists; skipping group creation.'
     }
     $owners = @(Invoke-AzJson -Arguments @('ad', 'group', 'owner', 'list', '--group', $groupId))
     if (@($owners | Where-Object { $_.id -eq $admin.id }).Count -eq 0) {
         $null = Invoke-AzJson -Arguments @('ad', 'group', 'owner', 'add', '--group', $groupId, '--owner-object-id', $admin.id)
+    } else {
+        Write-Host 'Admin is already a group owner; skipping owner assignment.'
     }
 
     $expectedIds = @()
     foreach ($number in 1..5) {
         $nickname = 'hack-user{0:00}' -f $number
         $upn = "$nickname@$domain"
-        $recordPath = Join-Path $credentialsDir "$nickname.json"
-        $record = [ordered]@{ tenantId = $tenant; subscriptionId = $subscription; userPrincipalName = $upn }
         if ($existingUsers.ContainsKey($nickname)) {
             $userId = $existingUsers[$nickname].id
-            $record.id = $userId
-            $record.status = 'reused-password-unchanged'
-            Write-PrivateJson -Path $recordPath -Value $record
+            Write-Host "$upn already exists; skipping user creation. Password unchanged."
         } else {
+            $recordPath = Join-Path $credentialsDir "$nickname.json"
+            $record = [ordered]@{ tenantId = $tenant; subscriptionId = $subscription; userPrincipalName = $upn }
             $password = 'Aa1!' + [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(24))
             $requestFile = Join-Path $credentialsDir 'request.json'
             $body = @{
@@ -262,36 +271,47 @@ try {
         $membership = Invoke-AzJson -Arguments @('ad', 'group', 'member', 'check', '--group', $groupId, '--member-id', $userId)
         if (-not $membership.value) {
             $null = Invoke-AzJson -Arguments @('ad', 'group', 'member', 'add', '--group', $groupId, '--member-id', $userId)
+        } else {
+            Write-Host "$upn is already a group member; skipping membership creation."
         }
         Write-Host "Ready: $upn"
     }
 
     if (-not $groupExists) {
         $null = Invoke-AzJson -Arguments @('group', 'create', '--name', 'hack-rg', '--location', $Location)
+    } else {
+        Write-Host 'hack-rg already exists; skipping resource group creation.'
     }
     foreach ($role in @($ownerRole, $sandboxRole)) {
+        $roleName = if ($role -eq $ownerRole) { 'Owner' } else { 'Container Apps SandboxGroup Data Owner' }
         $assignments = @(Get-ExactRoleAssignments -Role $role)
         if ($assignments.Count -eq 0) {
             $null = Invoke-AzJson -Arguments @('role', 'assignment', 'create', '--assignee-object-id', $groupId,
                 '--assignee-principal-type', 'Group', '--role', $role, '--scope', $scope)
         } elseif ($assignments.Count -ne 1 -or (Test-RoleAssignmentCondition -Assignment $assignments[0])) {
             throw 'An existing role assignment is conditional or ambiguous. Review it before continuing.'
+        } else {
+            Write-Host "Role assignment $roleName already exists on hack-rg; skipping creation."
         }
     }
 
     $members = @(Invoke-AzJson -Arguments @('ad', 'group', 'member', 'list', '--group', $groupId))
     $memberIds = @($members | ForEach-Object { $_.id })
     if ($memberIds.Count -ne 5 -or @($expectedIds | Where-Object { $_ -notin $memberIds }).Count -gt 0) {
-        throw 'Group membership verification failed. Allow directory changes to propagate and rerun with -ReuseExisting.'
+        throw 'Group membership verification failed. Allow directory changes to propagate and rerun the same command.'
     }
     foreach ($role in @($ownerRole, $sandboxRole)) {
         $assignments = @(Get-ExactRoleAssignments -Role $role)
         if ($assignments.Count -ne 1 -or (Test-RoleAssignmentCondition -Assignment $assignments[0])) {
-            throw 'Role assignment verification failed. Allow propagation and rerun with -ReuseExisting.'
+            throw 'Role assignment verification failed. Allow propagation and rerun the same command.'
         }
     }
     Write-Host "Setup complete. Azure Admin object ID: $groupId"
-    Write-Host "Credentials: $credentialsDir (reused users retain their existing passwords)."
+    if ($credentialsDir) {
+        Write-Host "Credentials for newly created users: $credentialsDir"
+    } else {
+        Write-Host 'No new users were created; no credential files were generated. Existing passwords are unchanged.'
+    }
 } catch {
     Write-Warning 'Setup stopped. No resources were rolled back. Preserve any credential records and resolve the error before rerunning.'
     throw

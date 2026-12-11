@@ -26,7 +26,7 @@ Docker-in-Docker requires a **privileged** dev container; use it only on a host 
 - **Bash:** `scripts\bootstrap-team.sh`
 - **PowerShell:** `scripts\bootstrap-team.ps1`
 
-The original trial owner runs the setup script once for the team. Both versions use `scripts\resource-providers.json` to register the required subscription providers, including AKS and its managed-identity, monitoring, and policy support. They skip registered providers and wait for pending registration to finish. Participants should not each rerun the script. Node.js/npm and MCP clients are not included; use an IT-approved environment for the MCP setup in Procedure 4.
+The original trial owner runs the setup script for the team and can rerun the same command to complete missing setup; **no reuse flag is needed**. Each resource is checked before creation: existing valid resources are skipped, and only missing setup is created. Existing users and passwords are preserved, and credential files are written only for new users. Both versions use `scripts\resource-providers.json` to request registration of the required subscription providers, including AKS and its managed-identity, monitoring, and policy support. They skip providers already registered or registering and submit missing registrations **without waiting**. Confirm required providers show **Registered** before deploying services. Participants should not each rerun the script. Node.js/npm and MCP clients are not included; use an IT-approved environment for the MCP setup in Procedure 4.
 
 ## Collaborate safely
 
