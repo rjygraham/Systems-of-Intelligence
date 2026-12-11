@@ -14,7 +14,7 @@ export MOCK_SANDBOX=cccccccc-cccc-4ccc-8ccc-cccccccccccc
 export MOCK_WINDOWS_PREFIX='\\wsl.localhost\MockDistro'
 MOCK_PROVIDERS=$(jq -c . "$script_dir/resource-providers.json")
 export MOCK_PROVIDERS
-echo '{"group":null,"users":[],"userCreates":0,"groupCreates":0,"resourceGroupCreates":0,"owners":[],"members":[],"rg":null,"roles":[],"providers":{"Microsoft.Compute":"Registered","Microsoft.App":"Registering"},"providerRegistrations":[],"providerQueries":0}' > "$MOCK_STATE"
+echo '{"group":null,"users":[],"userCreates":0,"groupCreates":0,"resourceGroupCreates":0,"owners":[],"members":[],"rg":null,"roles":[],"providers":{"Microsoft.Compute":"Registered","Microsoft.App":"Registering"},"providerRegistrations":[],"providerQueries":0,"providerQueryNamespaces":[]}' > "$MOCK_STATE"
 
 option() {
     local name=$1
@@ -38,6 +38,8 @@ file_mode() {
     fi
 }
 az() {
+    # WSL's Windows CLI can consume all inherited stdin, including a while-loop's input.
+    cat >/dev/null
     if [[ ${1:-} == --version ]]; then
         printf 'Python (%s) 3.14.10\n' "${MOCK_AZ_PLATFORM:-Linux}"
         return
@@ -53,7 +55,7 @@ az() {
             namespace=$(option --namespace "$@")
             [[ $(option --subscription "$@") == "$MOCK_SUBSCRIPTION" ]] || return 1
             jq -e --arg namespace "$namespace" 'index($namespace) != null' <<< "$MOCK_PROVIDERS" >/dev/null || return 1
-            update '.providerQueries += 1'
+            update --arg namespace "$namespace" '.providerQueries += 1 | .providerQueryNamespaces += [$namespace]'
             jq --arg namespace "$namespace" '{namespace:$namespace,registrationState:(.providers[$namespace] // "NotRegistered")}' "$MOCK_STATE" ;;
         "provider register --namespace" )
             local namespace
@@ -165,7 +167,8 @@ jq -e '(.users | length) == 5 and (.members | unique | length) == 5 and
 jq -e --argjson expected "$MOCK_PROVIDERS" '.providers as $states |
     all($expected[]; $states[.] == "Registered" or $states[.] == "Registering") and
     ((.providerRegistrations | sort) == (($expected - ["Microsoft.Compute", "Microsoft.App"]) | sort)) and
-    .providerQueries == ($expected | length)' "$MOCK_STATE" >/dev/null
+    .providerQueries == ($expected | length) and
+    ((.providerQueryNamespaces | sort) == ($expected | sort))' "$MOCK_STATE" >/dev/null
 grep -Fq 'Confirm Registered status before deploying services.' "$test_root/output.log"
 records=$(find "$HOME/.hackathon-credentials" -mindepth 1 -maxdepth 1 -type d)
 jq -s . "$records"/hack-user*.json > "$test_root/original-records.json"
@@ -248,6 +251,7 @@ jq -es 'length == 1 and .[0].status == "created" and .[0].userPrincipalName == "
 jq -s . "$records"/hack-user*.json | cmp - "$test_root/original-records.json"
 echo 'PASS: Create-if-missing checks without flags, no credential output for existing users, missing-setup repair, legacy switches, and unsafe-resource rejection.'
 echo 'PASS: Provider subscription scope, non-blocking registration without polling, pending-status reporting, and rerun recovery.'
+echo 'PASS: Every provider is checked exactly once even when the CLI consumes stdin.'
 echo 'PASS: Missing, null, and empty role conditions accepted; nonempty conditions rejected; no subscription prompt.'
 echo 'PASS: Bash local-style setup, explicit private credentials despite an ignored umask, paths with spaces, and friendly role names.'
 if [[ ${MOCK_AZ_PLATFORM:-Linux} == Windows ]]; then

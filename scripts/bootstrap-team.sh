@@ -51,7 +51,8 @@ guid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 [[ $location =~ ^[a-z][a-z0-9]+$ ]] || fail "Use an Azure region name such as westus3."
 for tool in az jq openssl; do command -v "$tool" >/dev/null || fail "Required tool is missing: $tool"; done
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-provider_namespaces=$(jq -er '.[]' "$script_dir/resource-providers.json")
+provider_namespace_lines=$(jq -er '.[]' "$script_dir/resource-providers.json")
+mapfile -t provider_namespaces <<< "$provider_namespace_lines"
 
 request_file=
 credentials_dir=
@@ -135,7 +136,7 @@ echo "Will provision Azure Admin, hack-user01 through hack-user05@$domain, and h
 echo "Azure Admin will receive Owner and SandboxGroup Data Owner ONLY on $scope."
 echo "Checking subscription resource providers. Registration requests will not block setup."
 provider_registration_pending=false
-while IFS= read -r namespace; do
+for namespace in "${provider_namespaces[@]}"; do
     registration_state=$(az_json provider show --namespace "$namespace" --subscription "$subscription_id" | jq -er '.registrationState')
     if [[ $registration_state == Registered ]]; then
         echo "Already registered: $namespace"
@@ -152,7 +153,7 @@ while IFS= read -r namespace; do
     fi
     provider_registration_pending=true
     echo "Registration requested: $namespace (not waiting for completion)."
-done <<< "$provider_namespaces"
+done
 if $provider_registration_pending; then
     echo "Provider registration may still be in progress. Confirm Registered status before deploying services."
 fi
