@@ -52,6 +52,8 @@ guid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 [[ $tenant_id =~ $guid && $subscription_id =~ $guid ]] || fail "Tenant and subscription IDs must be GUIDs."
 [[ $location =~ ^[a-z][a-z0-9]+$ ]] || fail "Use an Azure region name such as westus3."
 for tool in az jq openssl; do command -v "$tool" >/dev/null || fail "Required tool is missing: $tool"; done
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+provider_namespaces=$(jq -er '.[]' "$script_dir/resource-providers.json")
 
 request_file=
 credentials_dir=
@@ -132,6 +134,23 @@ fi
 echo "Tenant: $tenant_id; subscription: $subscription_id; region: $location"
 echo "Will provision Azure Admin, hack-user01 through hack-user05@$domain, and hack-rg."
 echo "Azure Admin will receive Owner and SandboxGroup Data Owner ONLY on $scope."
+echo "Checking subscription resource providers. Registration can take several minutes per provider."
+while IFS= read -r namespace; do
+    registration_state=$(az_json provider show --namespace "$namespace" --subscription "$subscription_id" | jq -er '.registrationState')
+    if [[ $registration_state == Registered ]]; then
+        echo "Already registered: $namespace"
+        continue
+    fi
+    echo "Registering $namespace on subscription $subscription_id (current state: $registration_state)..."
+    if ! az_json provider register --namespace "$namespace" --subscription "$subscription_id" --wait >/dev/null; then
+        fail "Resource provider $namespace registration failed. Check subscription-level registration permissions and service availability, then rerun."
+    fi
+    registration_state=$(az_json provider show --namespace "$namespace" --subscription "$subscription_id" | jq -er '.registrationState')
+    [[ $registration_state == Registered ]] ||
+        fail "Resource provider $namespace is $registration_state, not Registered. Resolve registration before rerunning."
+    echo "Registered: $namespace"
+done <<< "$provider_namespaces"
+
 credentials_root="$HOME/.hackathon-credentials"
 [[ ! -L $credentials_root ]] || fail "The credential directory must not be a symbolic link."
 mkdir -p -- "$credentials_root"

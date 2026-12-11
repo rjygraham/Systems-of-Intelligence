@@ -11,7 +11,9 @@ export MOCK_TENANT=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 export MOCK_SUBSCRIPTION=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb
 export MOCK_SANDBOX=cccccccc-cccc-4ccc-8ccc-cccccccccccc
 export MOCK_WINDOWS_PREFIX='\\wsl.localhost\MockDistro'
-echo '{"group":null,"users":[],"owners":[],"members":[],"rg":null,"roles":[]}' > "$MOCK_STATE"
+MOCK_PROVIDERS=$(jq -c . "$script_dir/resource-providers.json")
+export MOCK_PROVIDERS
+echo '{"group":null,"users":[],"owners":[],"members":[],"rg":null,"roles":[],"providers":{"Microsoft.Compute":"Registered","Microsoft.App":"Registering"},"providerRegistrations":[]}' > "$MOCK_STATE"
 
 option() {
     local name=$1
@@ -35,9 +37,30 @@ az() {
     case "$1 $2 ${3:-}" in
         "account set "* ) ;;
         "account show "* )
-            jq -n --arg tenant "$MOCK_TENANT" --arg subscription "$MOCK_SUBSCRIPTION" \
+            jq -n --arg tenant "${MOCK_TENANT_OVERRIDE:-$MOCK_TENANT}" --arg subscription "$MOCK_SUBSCRIPTION" \
                 '{tenantId:$tenant,id:$subscription,state:"Enabled",user:{type:"user"}}' ;;
         "account list-locations "* ) echo '[{"name":"westus3"}]' ;;
+        "provider show --namespace" )
+            local namespace
+            namespace=$(option --namespace "$@")
+            [[ $(option --subscription "$@") == "$MOCK_SUBSCRIPTION" ]] || return 1
+            jq -e --arg namespace "$namespace" 'index($namespace) != null' <<< "$MOCK_PROVIDERS" >/dev/null || return 1
+            jq --arg namespace "$namespace" '{namespace:$namespace,registrationState:(.providers[$namespace] // "NotRegistered")}' "$MOCK_STATE" ;;
+        "provider register --namespace" )
+            local namespace state
+            namespace=$(option --namespace "$@")
+            [[ $(option --subscription "$@") == "$MOCK_SUBSCRIPTION" ]] || return 1
+            [[ " $* " == *" --wait "* ]] || { echo 'Registration did not wait.' >&2; return 1; }
+            jq -e --arg namespace "$namespace" '.providers[$namespace] != "Registered"' "$MOCK_STATE" >/dev/null || return 1
+            update --arg namespace "$namespace" '.providerRegistrations += [$namespace]'
+            if [[ ${MOCK_FAILED_PROVIDER:-} == "$namespace" ]]; then
+                echo "Simulated registration failure: $namespace" >&2
+                return 1
+            fi
+            state=Registered
+            if [[ ${MOCK_PENDING_PROVIDER:-} == "$namespace" ]]; then state=Registering; fi
+            update --arg namespace "$namespace" --arg state "$state" '.providers[$namespace] = $state'
+            echo '{}' ;;
         "ad signed-in-user show" ) echo '{"id":"admin"}' ;;
         "role definition list" ) jq -n --arg id "$MOCK_SANDBOX" '[{id:$id}]' ;;
         "ad group list" ) jq '[.group | select(. != null)]' "$MOCK_STATE" ;;
@@ -46,6 +69,7 @@ az() {
             filter=$(option --filter "$@"); upn=${filter#*\'}; upn=${upn%\'}
             jq --arg upn "$upn" '[.users[] | select(.userPrincipalName == $upn)]' "$MOCK_STATE" ;;
         "ad group create" )
+            jq -e --argjson expected "$MOCK_PROVIDERS" '.providers as $states | all($expected[]; $states[.] == "Registered")' "$MOCK_STATE" >/dev/null || return 1
             update '.group = {id:"group",securityEnabled:true,mailEnabled:false,isAssignableToRole:false,groupTypes:[]}'
             jq '.group' "$MOCK_STATE" ;;
         "ad group owner" )
@@ -117,6 +141,9 @@ run_script() {
 run_script
 jq -e '(.users | length) == 5 and (.members | unique | length) == 5 and
     (.roles | length) == 2 and .owners == ["admin"]' "$MOCK_STATE" >/dev/null
+jq -e --argjson expected "$MOCK_PROVIDERS" '.providers as $states |
+    all($expected[]; $states[.] == "Registered") and
+    ((.providerRegistrations | sort) == (($expected - ["Microsoft.Compute"]) | sort))' "$MOCK_STATE" >/dev/null
 records=$(find "$HOME/.hackathon-credentials" -mindepth 1 -maxdepth 1 -type d)
 for file in "$records"/hack-user*.json; do
     jq -er '.initialPassword' "$file" > "$test_root/password.txt"
@@ -133,6 +160,7 @@ pwsh -NoLogo -NoProfile -Command '
     }'
 run_script --reuse-existing
 jq -e '(.users | length) == 5 and (.roles | length) == 2' "$MOCK_STATE" >/dev/null
+jq -e --argjson expected "$MOCK_PROVIDERS" '(.providerRegistrations | length) == (($expected | length) - 1)' "$MOCK_STATE" >/dev/null
 for condition in null '""'; do
     update --argjson condition "$condition" '.roles |= map(. + {condition:$condition})'
     run_script --reuse-existing
@@ -142,6 +170,33 @@ if run_script --reuse-existing > "$test_root/conditional.log"; then
     echo 'An existing conditional role assignment was accepted.' >&2; exit 1
 fi
 grep -q 'conditional or ambiguous' "$test_root/output.log"
+update '.roles[0].condition = null'
+credential_directory_count=$(find "$HOME/.hackathon-credentials" -mindepth 1 -maxdepth 1 -type d | wc -l)
+for failure_mode in command unfinished; do
+    update '.providers["Microsoft.ContainerService"] = "NotRegistered"'
+    if [[ $failure_mode == command ]]; then
+        export MOCK_FAILED_PROVIDER=Microsoft.ContainerService
+    else
+        export MOCK_PENDING_PROVIDER=Microsoft.ContainerService
+    fi
+    if run_script --reuse-existing > "$test_root/provider-failure.log"; then
+        echo 'A provider registration failure was ignored.' >&2; exit 1
+    fi
+    grep -q 'Resource provider Microsoft.ContainerService' "$test_root/output.log"
+    [[ $(find "$HOME/.hackathon-credentials" -mindepth 1 -maxdepth 1 -type d | wc -l) == "$credential_directory_count" ]]
+    jq -e '(.users | length) == 5 and (.roles | length) == 2' "$MOCK_STATE" >/dev/null
+    unset MOCK_FAILED_PROVIDER MOCK_PENDING_PROVIDER
+done
+run_script --reuse-existing
+jq -e --argjson expected "$MOCK_PROVIDERS" '.providers as $states | all($expected[]; $states[.] == "Registered")' "$MOCK_STATE" >/dev/null
+registration_count=$(jq '.providerRegistrations | length' "$MOCK_STATE")
+export MOCK_TENANT_OVERRIDE=dddddddd-dddd-4ddd-8ddd-dddddddddddd
+if run_script --reuse-existing > "$test_root/tenant-mismatch.log"; then
+    echo 'A mismatched tenant was accepted.' >&2; exit 1
+fi
+unset MOCK_TENANT_OVERRIDE
+[[ $(jq '.providerRegistrations | length' "$MOCK_STATE") == "$registration_count" ]]
+echo 'PASS: Provider subscription scope, registration waiting/skipping, failure reporting, and rerun recovery.'
 echo 'PASS: Missing, null, and empty role conditions accepted; nonempty conditions rejected; no subscription prompt.'
 echo 'PASS: Bash local-style setup, private credentials, paths with spaces, and reuse without password resets.'
 if [[ ${MOCK_AZ_PLATFORM:-Linux} == Windows ]]; then
