@@ -95,6 +95,7 @@ $Location = $Location.ToLowerInvariant()
 $requestFile = $null
 $credentialsDir = $null
 try {
+    $providerNamespaces = @(Get-Content -LiteralPath (Join-Path $PSScriptRoot 'resource-providers.json') -Raw | ConvertFrom-Json)
     $windowsAzureCliFromWsl = $false
     if (-not $IsWindows -and (Get-Command wslpath -ErrorAction SilentlyContinue)) {
         $cliVersion = & az --version
@@ -174,6 +175,26 @@ try {
     Write-Host "Tenant: $tenant; subscription: $subscription; region: $Location"
     Write-Host "Will provision Azure Admin, hack-user01 through hack-user05@$domain, and hack-rg."
     Write-Host "Azure Admin will receive Owner and SandboxGroup Data Owner ONLY on $scope."
+    Write-Host 'Checking subscription resource providers. Registration can take several minutes per provider.'
+    foreach ($namespace in $providerNamespaces) {
+        $provider = Invoke-AzJson -Arguments @('provider', 'show', '--namespace', $namespace, '--subscription', $subscription)
+        if ($provider.registrationState -eq 'Registered') {
+            Write-Host "Already registered: $namespace"
+            continue
+        }
+        Write-Host "Registering $namespace on subscription $subscription (current state: $($provider.registrationState))..."
+        try {
+            $null = Invoke-AzJson -Arguments @('provider', 'register', '--namespace', $namespace, '--subscription', $subscription, '--wait')
+        } catch {
+            throw "Resource provider $namespace registration failed. Check subscription-level registration permissions and service availability, then rerun. $($_.Exception.Message)"
+        }
+        $provider = Invoke-AzJson -Arguments @('provider', 'show', '--namespace', $namespace, '--subscription', $subscription)
+        if ($provider.registrationState -ne 'Registered') {
+            throw "Resource provider $namespace is $($provider.registrationState), not Registered. Resolve registration before rerunning."
+        }
+        Write-Host "Registered: $namespace"
+    }
+
     $credentialsRoot = Join-Path $HOME '.hackathon-credentials'
     if ((Test-Path -LiteralPath $credentialsRoot) -and (Get-Item -LiteralPath $credentialsRoot -Force).LinkType) {
         throw 'The credential directory must not be a symbolic link.'

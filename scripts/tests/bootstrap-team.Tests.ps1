@@ -8,11 +8,21 @@ $null = New-Item -ItemType Directory -Path $testRoot
 $originalHome = $HOME
 Set-Variable -Name HOME -Value $testRoot -Scope Script -Force
 $tenant = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+$mockTenantId = $tenant
 $subscription = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 $sandboxRole = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
 $state = @{ group = $null; users = @(); members = @(); owners = @(); roles = @(); resourceGroup = $null
-    creates = 0; pathConversions = 0 }
+    creates = 0; pathConversions = 0
+    providers = @{ 'Microsoft.Compute' = 'Registered'; 'Microsoft.App' = 'Registering' }
+    providerRegistrations = @(); failedProvider = $null; pendingProvider = $null }
 $windowsPathPrefix = '\\wsl.localhost\MockDistro'
+$expectedProviders = @(
+    'Microsoft.App', 'Microsoft.ContainerRegistry', 'Microsoft.DBforPostgreSQL', 'Microsoft.DocumentDB',
+    'Microsoft.Storage', 'Microsoft.OperationalInsights', 'Microsoft.Compute', 'Microsoft.Network',
+    'Microsoft.Kubernetes', 'Microsoft.CognitiveServices', 'Microsoft.ContainerService', 'Microsoft.ManagedIdentity',
+    'Microsoft.Insights', 'Microsoft.Monitor', 'Microsoft.AlertsManagement', 'Microsoft.OperationsManagement',
+    'Microsoft.PolicyInsights'
+)
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -63,10 +73,31 @@ function az {
     $result = switch (($a | Select-Object -First 3) -join ' ') {
         'account set --subscription' { break }
         'account show --only-show-errors' {
-            @{ tenantId = $tenant; id = $subscription; state = 'Enabled'; user = @{ type = 'user' } }; break
+            @{ tenantId = $mockTenantId; id = $subscription; state = 'Enabled'; user = @{ type = 'user' } }; break
         }
         'ad signed-in-user show' { @{ id = 'admin' }; break }
         'account list-locations --only-show-errors' { ,@(@{ name = 'westus3' }); break }
+        'provider show --namespace' {
+            $namespace = Value '--namespace'
+            Assert-True ((Value '--subscription') -eq $subscription) 'Provider status queried on the wrong subscription.'
+            Assert-True ($namespace -in $expectedProviders) 'Unexpected resource provider.'
+            $registrationState = if ($state.providers.ContainsKey($namespace)) { $state.providers[$namespace] } else { 'NotRegistered' }
+            @{ namespace = $namespace; registrationState = $registrationState }; break
+        }
+        'provider register --namespace' {
+            $namespace = Value '--namespace'
+            Assert-True ((Value '--subscription') -eq $subscription) 'Provider registered on the wrong subscription.'
+            Assert-True ('--wait' -in $a) 'Provider registration did not wait for completion.'
+            Assert-True ($namespace -in $expectedProviders) 'Unexpected resource provider.'
+            Assert-True ($state.providers[$namespace] -ne 'Registered') 'Already registered provider was registered again.'
+            $state.providerRegistrations += $namespace
+            if ($state.failedProvider -eq $namespace) {
+                $global:LASTEXITCODE = 1
+                return
+            }
+            $state.providers[$namespace] = if ($state.pendingProvider -eq $namespace) { 'Registering' } else { 'Registered' }
+            break
+        }
         'role definition list' { ,@(@{ id = $sandboxRole }); break }
         'ad group list' { ,@($state.group | Where-Object { $null -ne $_ }); break }
         'ad user list' {
@@ -80,6 +111,7 @@ function az {
             $state.resourceGroup; break
         }
         'ad group create' {
+            Assert-True (@($expectedProviders | Where-Object { $state.providers[$_] -ne 'Registered' }).Count -eq 0) 'Group created before provider registration completed.'
             $state.group = @{ id = 'group'; securityEnabled = $true; mailEnabled = $false
                 isAssignableToRole = $false; groupTypes = @() }
             $state.group; break
@@ -143,8 +175,16 @@ function az {
 }
 
 try {
+    $manifestPath = Join-Path (Split-Path $scriptPath) 'resource-providers.json'
+    $manifestProviders = @(Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json)
+    Assert-True ($manifestProviders.Count -eq $expectedProviders.Count -and
+        @(Compare-Object $expectedProviders $manifestProviders).Count -eq 0) 'Provider manifest does not match the requested services and AKS dependencies.'
     $output = & $scriptPath -TenantId $tenant -SubscriptionId $subscription -Location westus3 6>&1 | Out-String
     Assert-True ($state.users.Count -eq 5 -and $state.members.Count -eq 5 -and $state.roles.Count -eq 2) 'Provisioning was incomplete.'
+    $expectedRegistrations = @($expectedProviders | Where-Object { $_ -ne 'Microsoft.Compute' })
+    Assert-True ($state.providerRegistrations.Count -eq $expectedRegistrations.Count -and
+        @(Compare-Object $expectedRegistrations $state.providerRegistrations).Count -eq 0) 'Expected providers were not registered exactly once.'
+    Assert-True (@($expectedProviders | Where-Object { $state.providers[$_] -ne 'Registered' }).Count -eq 0) 'Not all providers reached Registered.'
     $root = Join-Path $HOME '.hackathon-credentials'
     Assert-PrivatePath -Path $root -Directory
     $directories = @(Get-ChildItem -LiteralPath $root -Directory)
@@ -164,6 +204,7 @@ try {
 
     $null = & $scriptPath -TenantId $tenant -SubscriptionId $subscription -Location westus3 -ReuseExisting 6>&1
     Assert-True ($state.creates -eq 5 -and $state.roles.Count -eq 2) 'Rerun recreated users or assignments.'
+    Assert-True ($state.providerRegistrations.Count -eq $expectedRegistrations.Count) 'Rerun re-registered completed providers.'
     foreach ($condition in @($null, '')) {
         foreach ($role in $state.roles) { $role.condition = $condition }
         $null = & $scriptPath -TenantId $tenant -SubscriptionId $subscription -Location westus3 -ReuseExisting 6>&1
@@ -178,6 +219,38 @@ try {
         $rejected = $true
     }
     Assert-True $rejected 'An existing conditional role assignment was accepted.'
+    $state.roles[0].condition = $null
+    $credentialDirectoryCount = @(Get-ChildItem -LiteralPath $root -Directory).Count
+    $failingProvider = 'Microsoft.ContainerService'
+    foreach ($failureMode in @('command', 'unfinished')) {
+        $state.providers[$failingProvider] = 'NotRegistered'
+        $state.failedProvider = if ($failureMode -eq 'command') { $failingProvider } else { $null }
+        $state.pendingProvider = if ($failureMode -eq 'unfinished') { $failingProvider } else { $null }
+        $rejected = $false
+        try {
+            $null = & $scriptPath -TenantId $tenant -SubscriptionId $subscription -Location westus3 -ReuseExisting 6>&1 3>$null
+        } catch {
+            if ($_.Exception.Message -notlike "*Resource provider $failingProvider*") { throw }
+            $rejected = $true
+        }
+        Assert-True $rejected "Provider $failureMode failure was not surfaced."
+        Assert-True (@(Get-ChildItem -LiteralPath $root -Directory).Count -eq $credentialDirectoryCount) 'Credentials created after failed provider registration.'
+        Assert-True ($state.creates -eq 5 -and $state.roles.Count -eq 2) 'Provisioning continued after failed provider registration.'
+    }
+    $state.failedProvider = $null
+    $state.pendingProvider = $null
+    $null = & $scriptPath -TenantId $tenant -SubscriptionId $subscription -Location westus3 -ReuseExisting 6>&1
+    Assert-True (@($expectedProviders | Where-Object { $state.providers[$_] -ne 'Registered' }).Count -eq 0) 'Provider registration did not recover on rerun.'
+    $registrationCount = $state.providerRegistrations.Count
+    $rejected = $false
+    try {
+        $null = & $scriptPath -TenantId 'dddddddd-dddd-4ddd-8ddd-dddddddddddd' -SubscriptionId $subscription -Location westus3 -ReuseExisting 6>&1 3>$null
+    } catch {
+        if ($_.Exception.Message -notlike '*specified tenant and subscription*') { throw }
+        $rejected = $true
+    }
+    Assert-True ($rejected -and $state.providerRegistrations.Count -eq $registrationCount) 'Provider registration ran with a mismatched tenant.'
+    Write-Host 'PASS: All requested providers and AKS dependencies, correct subscription, registration waiting/skipping, failure reporting, and rerun recovery.'
     Write-Host 'PASS: Missing, null, and empty role conditions accepted; nonempty conditions rejected; no subscription prompt.'
     Write-Host "PASS: PowerShell on $([Runtime.InteropServices.RuntimeInformation]::OSDescription): fresh setup, private credentials, paths with spaces, and reuse without password resets."
     if ($SimulateWindowsCli) { Write-Host 'PASS: WSL with Windows Azure CLI uses converted UNC paths for all five JSON request files.' }

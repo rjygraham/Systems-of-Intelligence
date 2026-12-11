@@ -28,7 +28,7 @@
 15. Make sure that you see your trial subscription with the status **Active**. Its name might be **Azure subscription 1**.
 16. Open the subscription's **Overview** or **Properties** page. Record its **Subscription ID** and **Directory (tenant) ID** for the team setup in Procedure 2.
 
-**Result:** Your free Azure account is ready. Continue to **Procedure 2: Run the team setup script (recommended)**. Use the original trial-owner account to run either `scripts\bootstrap-team.sh` or `scripts\bootstrap-team.ps1` with the tenant and subscription IDs recorded above. The script creates the team member accounts, Azure Admin group, `hack-rg`, and its initial role assignments. Use the resulting member accounts, not the personal trial-owner sign-in, for Sandboxes.
+**Result:** Your free Azure account is ready. Continue to **Procedure 2: Run the team setup script (recommended)**. Use the original trial-owner account to run either `scripts\bootstrap-team.sh` or `scripts\bootstrap-team.ps1` with the tenant and subscription IDs recorded above. The script registers subscription resource providers and creates the team member accounts, Azure Admin group, `hack-rg`, and its initial role assignments. Use the resulting member accounts, not the personal trial-owner sign-in, for Sandboxes.
 
 ## If you have a problem
 

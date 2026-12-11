@@ -4,7 +4,7 @@ We encourage you to use the following services to host your agent swarm. Create 
 
 ## Use the prepared CLI environment
 
-Use a local Azure CLI installation or the optional Linux dev container from **Procedure 2: Prepare the CLI environment** for the CLI commands below. The container includes Azure CLI, Bicep, and PowerShell, but is not required. If you used the manual portal alternative, choose one of those CLI environments before running commands.
+Use a local Azure CLI installation or the optional Linux dev container from **Procedure 2: Prepare the CLI environment** for the CLI commands below. The container includes Azure CLI, Bicep, PowerShell, and Docker-in-Docker, but is not required. If you used the manual portal alternative, choose one of those CLI environments before running commands.
 
 The original trial owner runs `scripts\bootstrap-team.sh` or `scripts\bootstrap-team.ps1` **once for the team**, following Procedure 2. Participants do not each rerun a bootstrap script. Continue here using your assigned member account for service setup; keep the original trial-owner account for subscription-level tasks.
 
@@ -12,7 +12,7 @@ The npm-based MCP setup in Procedure 4 is separate and requires an IT-approved e
 
 ## Verify the existing resource group
 
-1. Complete **Procedure 2: Run the team setup script (recommended)** and its **Part E** access checks first, or complete its manual alternative. The setup creates **hack-rg** and assigns the **Azure Admin** group both **Owner** and **Container Apps SandboxGroup Data Owner** on that resource group.
+1. Complete **Procedure 2: Run the team setup script (recommended)** and its **Part E** access checks first, or complete its manual alternative. The setup registers the subscription resource providers, creates **hack-rg**, and assigns the **Azure Admin** group both **Owner** and **Container Apps SandboxGroup Data Owner** on that resource group.
 2. In the portal, open **Resource groups** > **hack-rg**. Confirm its subscription and region, and use that region for the services below. If the group is missing or setup was interrupted, have the original trial owner follow Procedure 2's rerun guidance (or complete its manual Part D) before continuing. Do not rerun a bootstrap script as a participant.
 3. Alternatively, with the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) installed, sign in with your assigned member account, select the subscription, and inspect the existing group:
 
@@ -85,9 +85,31 @@ Any **Azure Admin** member can perform these steps for resources within `hack-rg
 
 Do not grant workload identities Owner or membership in **Azure Admin**, and do not copy member-user passwords into workloads. If the target resource is outside `hack-rg`, ask its administrator to grant access; the team's resource-group Owner assignment does not extend there.
 
+## Build and push container images
+
+[ACR Tasks are temporarily paused for Azure free credits](https://learn.microsoft.com/azure/container-registry/container-registry-tasks-overview), so `az acr build` may be unavailable on the trial subscription. Instead, use Docker to build an image locally or inside the prepared dev container, then push it to ACR. No cloud build task is needed.
+
+Create your registry first and assign the team **AcrPush** as described above. Sign in with your assigned member account and select the team's subscription. From the directory containing your application's Dockerfile, run these **Bash** commands. Replace `<registry-name>` with the registry's Azure resource name, not its login server:
+
+```bash
+registry="<registry-name>"
+login_server=$(az acr show --name "$registry" --resource-group hack-rg --query loginServer --output tsv)
+image="$login_server/hack-agent:v1"
+
+docker version
+docker build --platform linux/amd64 --tag "$image" .
+docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}'
+az acr login --name "$registry"
+docker push "$image"
+```
+
+Confirm that the image inspection reports **linux/amd64**, the [architecture required by Azure Container Apps](https://learn.microsoft.com/azure/container-apps/containers). Keep `--platform linux/amd64` on Apple Silicon too; building and running that image uses emulation and can be slower. Use a new image tag for each deployment. Keep credentials and other sensitive files out of the build context with a `.dockerignore` file.
+
+If `docker` is missing or its server is unavailable inside an existing dev container, rebuild it as described in Procedure 2. Docker-in-Docker keeps its images separate from the host daemon, so a host image is not automatically available inside the dev container.
+
 **Warnings:**
 - Container Apps Sandboxes need a **Microsoft Entra ID account**. Use the member accounts from Procedure 2, including for the Team Lead. A personal Microsoft account does not work. The free-trial/member-account combination still needs the dry-run check described in Procedures 1 and 2. See https://learn.microsoft.com/azure/container-apps/sandboxes-quickstart-portal.
-- Before first use, the **original trial admin** must register the resource providers `Microsoft.ContainerRegistry`, `Microsoft.App`, `Microsoft.DocumentDB`, `Microsoft.DBforPostgreSQL`, and `Microsoft.Storage`, plus `Microsoft.ManagedIdentity` if using user-assigned managed identities. Open **Subscriptions** > your subscription > **Resource providers**. Select each required provider, then **Register**. Owner on `hack-rg` does not grant this subscription-level permission.
+- The setup scripts in **Procedure 2** register the providers in `scripts\resource-providers.json`, including AKS (`Microsoft.ContainerService`), managed identities, and monitoring/policy dependencies. Manual setup teams must complete the equivalent registration in Procedure 2, Part A. For older setups, have the **original trial admin** rerun a current setup script with the reuse flag, or register missing providers under **Subscriptions** > your subscription > **Resource providers**. Owner on `hack-rg` does not grant this subscription-level permission.
 - The free trial has quotas. Check them early.
 
 **Learn more:**

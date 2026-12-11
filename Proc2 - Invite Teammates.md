@@ -6,6 +6,7 @@
 - The **Subscription ID** and **Directory (tenant) ID** recorded in Procedure 1.
 - Permission to create users and security groups in that tenant: **User Administrator** or **Global Administrator**.
 - Permission to assign Azure roles on the subscription: **Owner** or **Role Based Access Control Administrator**, plus permission to create a resource group. The account that created the trial normally has Owner on the subscription.
+- Permission to register resource providers on the subscription (`Microsoft.Resources/subscriptions/providers/register/action`), included in subscription **Owner** or **Contributor**. Role Based Access Control Administrator alone is not sufficient. The scripts use the original trial owner's subscription permissions; they do not grant subscription-level roles to the team group.
 - A password manager or another approved secure way to record and deliver initial credentials.
 - Access to the Azure portal at https://portal.azure.com.
 
@@ -17,16 +18,22 @@
 
 ## Prepare the CLI environment
 
-Choose either a **local installation** or the **optional dev container**. Docker is not required for local execution.
+Choose either a **local installation** or the **optional dev container**. Docker is not required for running the setup scripts locally.
 
 | Environment | Prerequisites |
 |---|---|
 | PowerShell on Windows, Linux, or macOS | [PowerShell 7.3 or later](https://learn.microsoft.com/powershell/scripting/install/installing-powershell) (`pwsh`) and [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) (`az`) on your PATH. No additional PowerShell modules are required. |
 | Bash on Linux, macOS, or WSL | Bash 4 or later, Azure CLI, `jq`, and `openssl` on your PATH. macOS's bundled Bash 3.2 is too old; install a current Bash or use PowerShell. With WSL, install `jq` and `openssl` in Linux. Use either native Linux Azure CLI or the Windows Azure CLI available through WSL interoperability; the scripts convert request-file paths for the Windows CLI. |
 | Git Bash on Windows | Git Bash, PowerShell 7.3 or later, and Azure CLI. The Bash entry point invokes the sibling PowerShell script so credential files receive Windows ACL protection; `jq` and `openssl` are not needed for this path. |
-| Optional Linux dev container | Docker Desktop with Linux containers, Visual Studio Code, and the [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers). Open this folder and run **Dev Containers: Reopen in Container**. |
+| Optional Linux dev container | Locally: Docker Desktop with Linux containers, Visual Studio Code, and the [Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers). Open this folder and run **Dev Containers: Reopen in Container**. Alternatively, create a GitHub Codespace from your team's repository; no local Docker installation is needed for Codespaces. |
 
-The `.devcontainer\devcontainer.json` configuration includes **Azure CLI**, **Bicep**, and **PowerShell**; `jq` and `openssl` are also available for the Bash script. Azure CLI's `az ad` commands manage Entra users and groups, so no separate Entra CLI is required. The container does not install Node.js or npm packages.
+The `.devcontainer\devcontainer.json` configuration includes **Azure CLI**, **Bicep**, **PowerShell**, **Docker-in-Docker**, and an **SSH server**; `jq` and `openssl` are also available for the Bash script. Azure CLI's `az ad` commands manage Entra users and groups, so no separate Entra CLI is required. The container does not install Node.js or npm packages.
+
+**Rebuild existing containers:** In VS Code, run **Dev Containers: Rebuild Container**; in a Codespace, run **Codespaces: Rebuild Container**. First import any generated credentials into your approved password manager. After rebuilding, run `docker version` in the container terminal and confirm that both client and server information appear.
+
+**Codespaces SSH access:** The `sshd` feature enables connections from the [GitHub CLI](https://cli.github.com/) with `gh codespace ssh --codespace "<codespace-name>"`. Rebuild an existing Codespace before using this feature. Use the authenticated Codespaces connection; do not make the SSH port public.
+
+**Docker requirements:** The Docker-in-Docker feature starts a separate Docker daemon and requests a **privileged** dev container. It does not mount the host Docker socket. The host must allow privileged containers; local users still need Docker Desktop or another compatible container runtime to launch the dev container. Images and build caches consume disk in a Docker data volume. Monitor usage with `docker system df` and remove only images and containers you no longer need, especially on small Codespaces.
 
 Sign in from the environment where you will run the script. Native Linux Azure CLI in WSL has its own sign-in; Windows Azure CLI invoked from WSL uses the Windows CLI's sign-in. Run `command -v az` and `az --version` in WSL to check which CLI is selected. Container sign-ins are separate, and host Azure credentials are not mounted or copied into the dev container. With `--use-device-code`, complete sign-in and MFA in your browser. Do not store passwords or tokens in configuration files.
 
@@ -58,7 +65,7 @@ az login --tenant "<tenant-id>" --use-device-code
 pwsh -NoProfile -File ./scripts/bootstrap-team.ps1 -TenantId "<tenant-id>" -SubscriptionId "<subscription-id>" -Location "westus3"
 ```
 
-Both versions discover the tenant's initial `onmicrosoft.com` domain, create **Azure Admin**, make the signed-in admin its group owner, create **hack-user01** through **hack-user05**, add them as members, create **hack-rg**, and assign **Owner** and **Container Apps SandboxGroup Data Owner** to the group at **hack-rg scope only**. They verify the subscription/tenant, group membership, and role assignments. They do not grant directory administrator roles, register resource providers, assign service-specific data roles, or remove old subscription-level assignments.
+Both versions discover the tenant's initial `onmicrosoft.com` domain, register the subscription resource providers listed below, create **Azure Admin**, make the signed-in admin its group owner, create **hack-user01** through **hack-user05**, add them as members, create **hack-rg**, and assign **Owner** and **Container Apps SandboxGroup Data Owner** to the group at **hack-rg scope only**. They verify the subscription/tenant, provider registration, group membership, and role assignments. They do not grant directory administrator roles, assign service-specific data roles, or remove old subscription-level assignments.
 
 The supplied tenant and subscription IDs select the target; the scripts validate them against your Azure sign-in and display the setup scope without asking you to type the subscription ID again. Review the arguments before running. The older `--yes` (Bash) and `-Yes` (PowerShell) flags are accepted for compatibility but are no longer needed. Azure subscription ownership does not imply Entra administration rights, and the scripts cannot establish that the signed-in user was historically the trial's creator.
 
@@ -70,6 +77,22 @@ If a WSL run reports **Unable to read JSON request payload**, check that you hav
 
 **After a successful run:** Record the displayed **Azure Admin object ID** for Procedure 3, import the credential records into your password manager, and go directly to **Part E**. Do not repeat Parts A-D. If upgrading an earlier setup, remove the group's old subscription-wide Contributor assignment as described in Part D.
 
+### Subscription resource providers
+
+Both scripts read the same list from `scripts\resource-providers.json` and register providers on the **supplied subscription**, not on `hack-rg`. Registration runs after the setup preflight checks and before credential files, users, or the resource group are created. Providers already **Registered** are skipped; other states, including **Registering**, use `az provider register --wait`, followed by a status check. This can take several minutes per provider. Any registration error or unfinished registration stops setup explicitly; reruns recheck all providers without resetting users' passwords.
+
+| Purpose | Providers |
+|---|---|
+| Container Apps and container images | `Microsoft.App`, `Microsoft.ContainerRegistry` |
+| Databases and storage | `Microsoft.DBforPostgreSQL`, `Microsoft.DocumentDB`, `Microsoft.Storage` |
+| Compute, networking, and managed identities | `Microsoft.Compute`, `Microsoft.Network`, `Microsoft.ManagedIdentity` |
+| AI services | `Microsoft.CognitiveServices` |
+| AKS | `Microsoft.ContainerService` |
+| Logs, monitoring, and AKS policy support | `Microsoft.OperationalInsights`, `Microsoft.Insights`, `Microsoft.Monitor`, `Microsoft.AlertsManagement`, `Microsoft.OperationsManagement`, `Microsoft.PolicyInsights` |
+| Originally requested Kubernetes provider | `Microsoft.Kubernetes` (retained from the requested list; this is for Arc-connected clusters, not AKS) |
+
+The additional Kubernetes coverage is for **AKS**, including its managed-identity, monitoring, and policy dependencies. No extra Arc-specific providers are added. Registration alone does not deploy clusters, enable monitoring or policy add-ons, or guarantee free-trial quotas and regional availability. See the [AKS quickstart](https://learn.microsoft.com/azure/aks/learn/quick-kubernetes-deploy-cli#register-resource-providers), [AKS monitoring prerequisites](https://learn.microsoft.com/azure/azure-monitor/containers/kubernetes-monitoring-enable), and [Azure Policy for Kubernetes](https://learn.microsoft.com/azure/governance/policy/concepts/policy-for-kubernetes).
+
 ## Part A: Select the subscription's tenant
 
 **Manual alternative:** Parts A-D are for teams not using the setup scripts. If a script completed successfully, skip to **Part E**.
@@ -78,6 +101,7 @@ If a WSL run reports **Unable to read JSON request payload**, check that you hav
 2. Open **Subscriptions** and select the trial subscription. Confirm its **Subscription ID** and **Directory (tenant) ID**.
 3. Open **Microsoft Entra ID**. On **Overview**, confirm that the **Tenant ID** matches the subscription's directory ID. If needed, use **Directories + subscriptions** to switch directories.
 4. Record the tenant's primary domain, for example `<directory>.onmicrosoft.com`. Create all five accounts and the group below in this tenant, not in a separate tenant.
+5. In **Subscriptions** > your trial subscription > **Resource providers**, register each provider from the table above. Wait for each to show **Registered** before continuing. This subscription-level step is performed automatically if you use a setup script instead.
 
 ## Part B: Create five member users and record credentials
 
@@ -136,7 +160,7 @@ Use the original admin account for these steps. Assign roles to **Azure Admin**,
 
 **Why two roles?** Owner lets members manage resources and create Azure RBAC role assignments at `hack-rg` or its child resources, including assignments to managed identities. Owner does not itself grant sandbox data access. All five members also need SandboxGroup Data Owner through the group; do not rely on an automatic role assignment to the person who creates a sandbox group.
 
-**Scope:** Both roles are assigned on `hack-rg`. Team members cannot use these assignments to manage access elsewhere in the subscription or administer Entra users and groups. Subscription-level tasks, such as resource-provider registration, remain with the original trial admin. If you followed an earlier version of this procedure, remove the group's subscription-wide Contributor assignment after verifying Owner access on `hack-rg`.
+**Scope:** Both roles are assigned on `hack-rg`. Team members cannot use these assignments to manage access elsewhere in the subscription or administer Entra users and groups. The original trial admin registers providers during scripted setup or manual Part A; any later subscription-level tasks still require that admin. If you followed an earlier version of this procedure, remove the group's subscription-wide Contributor assignment after verifying Owner access on `hack-rg`.
 
 As services are created in Procedure 3, any **Azure Admin** member can assign the additional human-access roles to the group on resources within `hack-rg`. Members can also grant each application's managed identity its own least-privilege roles on the resources it needs. Do not add application identities to this human admin group.
 
@@ -155,6 +179,7 @@ As services are created in Procedure 3, any **Azure Admin** member can assign th
 
 - If you cannot create users or the group, check your **Microsoft Entra directory role**, not just your subscription role.
 - If **Add role assignment** is unavailable, use an account with **Owner** or **Role Based Access Control Administrator** at that scope. Contributor is not sufficient.
+- If provider registration fails, check the named provider's status under **Subscriptions** > your subscription > **Resource providers** and the original admin's subscription-level registration permissions. Resolve permission, policy, or service-availability errors before rerunning with the reuse flag if team identities already exist. The scripts do not silently skip failed registrations.
 - If a participant cannot see the subscription or `hack-rg`, confirm their full sign-in name, tenant, group membership, and the group's Owner assignment on `hack-rg`. Check portal subscription filters. Allow time for access changes to propagate, then sign out and back in.
 - If sandbox operations return `403`, check the group's **Container Apps SandboxGroup Data Owner** assignment on `hack-rg` and confirm the sandbox group is in that resource group.
 - If a personal-account error appears, sign out and use the new member account. If the free-trial/member-account flow still fails, record the error without credentials and escalate to the event organizers.
