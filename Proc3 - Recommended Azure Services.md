@@ -6,7 +6,7 @@ We encourage you to use the following services to host your agent swarm. Create 
 
 Use a local Azure CLI installation or the optional Linux dev container from **Procedure 2: Prepare the CLI environment** for the CLI commands below. The container includes Azure CLI, Bicep, PowerShell, and Docker-in-Docker, but is not required. If you used the manual portal alternative, choose one of those CLI environments before running commands.
 
-The original trial owner runs `scripts\bootstrap-team.sh` or `scripts\bootstrap-team.ps1` **once for the team**, following Procedure 2. Participants do not each rerun a bootstrap script. Continue here using your assigned member account for service setup; keep the original trial-owner account for subscription-level tasks.
+The original trial owner runs `scripts\bootstrap-team.sh` or `scripts\bootstrap-team.ps1` **for the team**, following Procedure 2, and can rerun the same command to complete missing setup without a reuse flag. Participants do not each rerun a bootstrap script. Continue here using your assigned member account for service setup; keep the original trial-owner account for subscription-level tasks.
 
 The npm-based MCP setup in Procedure 4 is separate and requires an IT-approved environment where those tools and package downloads are permitted.
 
@@ -109,7 +109,7 @@ If `docker` is missing or its server is unavailable inside an existing dev conta
 
 **Warnings:**
 - Container Apps Sandboxes need a **Microsoft Entra ID account**. Use the member accounts from Procedure 2, including for the Team Lead. A personal Microsoft account does not work. The free-trial/member-account combination still needs the dry-run check described in Procedures 1 and 2. See https://learn.microsoft.com/azure/container-apps/sandboxes-quickstart-portal.
-- The setup scripts in **Procedure 2** register the providers in `scripts\resource-providers.json`, including AKS (`Microsoft.ContainerService`), managed identities, and monitoring/policy dependencies. Manual setup teams must complete the equivalent registration in Procedure 2, Part A. For older setups, have the **original trial admin** rerun a current setup script with the reuse flag, or register missing providers under **Subscriptions** > your subscription > **Resource providers**. Owner on `hack-rg` does not grant this subscription-level permission.
+- The setup scripts in **Procedure 2** register the providers in `scripts\resource-providers.json`, including AKS (`Microsoft.ContainerService`), managed identities, and monitoring/policy dependencies. Manual setup teams must complete the equivalent registration in Procedure 2, Part A. For older setups, have the **original trial admin** rerun a current setup script with the same arguments (no reuse flag is needed), or register missing providers under **Subscriptions** > your subscription > **Resource providers**. Owner on `hack-rg` does not grant this subscription-level permission.
 - The free trial has quotas. Check them early.
 
 **Learn more:**

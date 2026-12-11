@@ -13,7 +13,7 @@ export MOCK_SANDBOX=cccccccc-cccc-4ccc-8ccc-cccccccccccc
 export MOCK_WINDOWS_PREFIX='\\wsl.localhost\MockDistro'
 MOCK_PROVIDERS=$(jq -c . "$script_dir/resource-providers.json")
 export MOCK_PROVIDERS
-echo '{"group":null,"users":[],"owners":[],"members":[],"rg":null,"roles":[],"providers":{"Microsoft.Compute":"Registered","Microsoft.App":"Registering"},"providerRegistrations":[]}' > "$MOCK_STATE"
+echo '{"group":null,"users":[],"userCreates":0,"groupCreates":0,"resourceGroupCreates":0,"owners":[],"members":[],"rg":null,"roles":[],"providers":{"Microsoft.Compute":"Registered","Microsoft.App":"Registering"},"providerRegistrations":[]}' > "$MOCK_STATE"
 
 option() {
     local name=$1
@@ -70,7 +70,7 @@ az() {
             jq --arg upn "$upn" '[.users[] | select(.userPrincipalName == $upn)]' "$MOCK_STATE" ;;
         "ad group create" )
             jq -e --argjson expected "$MOCK_PROVIDERS" '.providers as $states | all($expected[]; $states[.] == "Registered")' "$MOCK_STATE" >/dev/null || return 1
-            update '.group = {id:"group",securityEnabled:true,mailEnabled:false,isAssignableToRole:false,groupTypes:[]}'
+            update '.groupCreates += 1 | .group = {id:"group",securityEnabled:true,mailEnabled:false,isAssignableToRole:false,groupTypes:[]}'
             jq '.group' "$MOCK_STATE" ;;
         "ad group owner" )
             case "$4" in
@@ -87,7 +87,7 @@ az() {
             esac ;;
         "group exists "* ) jq '.rg != null' "$MOCK_STATE" ;;
         "group show "* ) jq '.rg' "$MOCK_STATE" ;;
-        "group create "* ) update --arg location "$(option --location "$@")" '.rg = {location:$location}'; echo '{}' ;;
+        "group create "* ) update --arg location "$(option --location "$@")" '.resourceGroupCreates += 1 | .rg = {location:$location}'; echo '{}' ;;
         "role assignment list" ) jq '.roles' "$MOCK_STATE" ;;
         "role assignment create" )
             local role
@@ -119,9 +119,9 @@ az() {
                 fi
                 jq -e '.passwordProfile.forceChangePasswordNextSignIn == true and
                     (.passwordProfile.password | length >= 32)' "$body" >/dev/null || return 1
-                number=$(jq '.users | length + 1' "$MOCK_STATE")
+                number=$(jq '.userCreates + 1' "$MOCK_STATE")
                 user=$(jq --arg id "user-$number" '. + {id:$id,creationType:null} | del(.passwordProfile)' "$body")
-                update --argjson user "$user" '.users += [$user]'
+                update --argjson user "$user" '.userCreates += 1 | .users += [$user]'
                 jq -n --arg id "user-$number" '{id:$id}'
             else return 1; fi ;;
         *) echo "Unexpected Azure mock call: $*" >&2; return 1 ;;
@@ -138,6 +138,12 @@ run_script() {
     bash "$script_dir/bootstrap-team.sh" "$MOCK_TENANT" "$MOCK_SUBSCRIPTION" westus3 "$@" < /dev/null > "$test_root/output.log" 2>&1 ||
         { cat "$test_root/output.log"; return 1; }
 }
+expect_setup_failure() {
+    if run_script > "$test_root/expected-failure.log"; then
+        echo "Expected setup to reject: $1" >&2; exit 1
+    fi
+    grep -q "$1" "$test_root/output.log"
+}
 run_script
 jq -e '(.users | length) == 5 and (.members | unique | length) == 5 and
     (.roles | length) == 2 and .owners == ["admin"]' "$MOCK_STATE" >/dev/null
@@ -145,6 +151,7 @@ jq -e --argjson expected "$MOCK_PROVIDERS" '.providers as $states |
     all($expected[]; $states[.] == "Registered") and
     ((.providerRegistrations | sort) == (($expected - ["Microsoft.Compute"]) | sort))' "$MOCK_STATE" >/dev/null
 records=$(find "$HOME/.hackathon-credentials" -mindepth 1 -maxdepth 1 -type d)
+jq -s . "$records"/hack-user*.json > "$test_root/original-records.json"
 for file in "$records"/hack-user*.json; do
     jq -er '.initialPassword' "$file" > "$test_root/password.txt"
     if grep -Fqf "$test_root/password.txt" "$test_root/output.log" "$MOCK_STATE"; then
@@ -158,15 +165,32 @@ pwsh -NoLogo -NoProfile -Command '
         $expected = if ($path.PSIsContainer) { 448 } else { 384 }
         if ([int][IO.File]::GetUnixFileMode($path.FullName) -ne $expected) { throw "Incorrect permissions: $path" }
     }'
-run_script --reuse-existing
-jq -e '(.users | length) == 5 and (.roles | length) == 2' "$MOCK_STATE" >/dev/null
+run_script
+jq -e '(.users | length) == 5 and .userCreates == 5 and .groupCreates == 1 and
+    .resourceGroupCreates == 1 and (.roles | length) == 2' "$MOCK_STATE" >/dev/null
 jq -e --argjson expected "$MOCK_PROVIDERS" '(.providerRegistrations | length) == (($expected | length) - 1)' "$MOCK_STATE" >/dev/null
+[[ $(find "$HOME/.hackathon-credentials" -mindepth 1 -maxdepth 1 -type d | wc -l) -eq 1 ]]
+run_script --reuse-existing --yes
+jq -e '.userCreates == 5 and (.roles | length) == 2' "$MOCK_STATE" >/dev/null
+[[ $(find "$HOME/.hackathon-credentials" -mindepth 1 -maxdepth 1 -type d | wc -l) -eq 1 ]]
+
+credential_directory_count=$(find "$HOME/.hackathon-credentials" -mindepth 1 -maxdepth 1 -type d | wc -l)
+update '.group.securityEnabled = false'
+expect_setup_failure 'assigned-membership security group'
+update '.group.securityEnabled = true | .users[0].accountEnabled = false'
+expect_setup_failure 'not an enabled tenant-local member'
+update '.users[0].accountEnabled = true | .members += ["unexpected-member"]'
+expect_setup_failure 'members other than the five intended users'
+update '.members -= ["unexpected-member"] | .rg.location = "eastus"'
+expect_setup_failure 'different region'
+update '.rg.location = "westus3"'
+[[ $(find "$HOME/.hackathon-credentials" -mindepth 1 -maxdepth 1 -type d | wc -l) == "$credential_directory_count" ]]
 for condition in null '""'; do
     update --argjson condition "$condition" '.roles |= map(. + {condition:$condition})'
-    run_script --reuse-existing
+    run_script
 done
 update '.roles[0].condition = "restricted"'
-if run_script --reuse-existing > "$test_root/conditional.log"; then
+if run_script > "$test_root/conditional.log"; then
     echo 'An existing conditional role assignment was accepted.' >&2; exit 1
 fi
 grep -q 'conditional or ambiguous' "$test_root/output.log"
@@ -179,7 +203,7 @@ for failure_mode in command unfinished; do
     else
         export MOCK_PENDING_PROVIDER=Microsoft.ContainerService
     fi
-    if run_script --reuse-existing > "$test_root/provider-failure.log"; then
+    if run_script > "$test_root/provider-failure.log"; then
         echo 'A provider registration failure was ignored.' >&2; exit 1
     fi
     grep -q 'Resource provider Microsoft.ContainerService' "$test_root/output.log"
@@ -187,15 +211,29 @@ for failure_mode in command unfinished; do
     jq -e '(.users | length) == 5 and (.roles | length) == 2' "$MOCK_STATE" >/dev/null
     unset MOCK_FAILED_PROVIDER MOCK_PENDING_PROVIDER
 done
-run_script --reuse-existing
+run_script
 jq -e --argjson expected "$MOCK_PROVIDERS" '.providers as $states | all($expected[]; $states[.] == "Registered")' "$MOCK_STATE" >/dev/null
 registration_count=$(jq '.providerRegistrations | length' "$MOCK_STATE")
 export MOCK_TENANT_OVERRIDE=dddddddd-dddd-4ddd-8ddd-dddddddddddd
-if run_script --reuse-existing > "$test_root/tenant-mismatch.log"; then
+if run_script > "$test_root/tenant-mismatch.log"; then
     echo 'A mismatched tenant was accepted.' >&2; exit 1
 fi
 unset MOCK_TENANT_OVERRIDE
 [[ $(jq '.providerRegistrations | length' "$MOCK_STATE") == "$registration_count" ]]
+
+update '.users |= map(select(.userPrincipalName != "hack-user05@hacktest.onmicrosoft.com")) |
+    .members -= ["user-5"] | .owners = [] | .roles = [.roles[0]] | .providers["Microsoft.Network"] = "NotRegistered"'
+find "$HOME/.hackathon-credentials" -mindepth 1 -maxdepth 1 -type d | sort > "$test_root/previous-directories.txt"
+run_script
+jq -e '.userCreates == 6 and (.users | length) == 5 and (.members | unique | length) == 5 and
+    .owners == ["admin"] and (.roles | length) == 2 and .groupCreates == 1 and .resourceGroupCreates == 1 and
+    .providers["Microsoft.Network"] == "Registered"' "$MOCK_STATE" >/dev/null
+repair_records=$(find "$HOME/.hackathon-credentials" -mindepth 1 -maxdepth 1 -type d | sort |
+    grep -Fvx -f "$test_root/previous-directories.txt")
+jq -es 'length == 1 and .[0].status == "created" and .[0].userPrincipalName == "hack-user05@hacktest.onmicrosoft.com"' \
+    "$repair_records"/hack-user*.json >/dev/null
+jq -s . "$records"/hack-user*.json | cmp - "$test_root/original-records.json"
+echo 'PASS: Create-if-missing checks without flags, no credential output for existing users, missing-setup repair, legacy switches, and unsafe-resource rejection.'
 echo 'PASS: Provider subscription scope, registration waiting/skipping, failure reporting, and rerun recovery.'
 echo 'PASS: Missing, null, and empty role conditions accepted; nonempty conditions rejected; no subscription prompt.'
 echo 'PASS: Bash local-style setup, private credentials, paths with spaces, and reuse without password resets.'
