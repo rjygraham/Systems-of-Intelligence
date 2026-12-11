@@ -65,7 +65,7 @@ az login --tenant "<tenant-id>" --use-device-code
 pwsh -NoProfile -File ./scripts/bootstrap-team.ps1 -TenantId "<tenant-id>" -SubscriptionId "<subscription-id>" -Location "westus3"
 ```
 
-Both versions discover the tenant's initial `onmicrosoft.com` domain, register the subscription resource providers listed below, create **Azure Admin**, make the signed-in admin its group owner, create **hack-user01** through **hack-user05**, add them as members, create **hack-rg**, and assign **Owner** and **Container Apps SandboxGroup Data Owner** to the group at **hack-rg scope only**. They verify the subscription/tenant, provider registration, group membership, and role assignments. They do not grant directory administrator roles, assign service-specific data roles, or remove old subscription-level assignments.
+Both versions discover the tenant's initial `onmicrosoft.com` domain, request registration of the subscription resource providers listed below, create **Azure Admin**, make the signed-in admin its group owner, create **hack-user01** through **hack-user05**, add them as members, create **hack-rg**, and assign **Owner** and **Container Apps SandboxGroup Data Owner** to the group at **hack-rg scope only**. They verify the subscription/tenant, group membership, and role assignments. Provider registration is asynchronous and may still be in progress when setup finishes. They do not grant directory administrator roles, assign service-specific data roles, or remove old subscription-level assignments.
 
 The supplied tenant and subscription IDs select the target; the scripts validate them against your Azure sign-in and display the setup scope without asking you to type the subscription ID again. Review the arguments before running. Each resource has an existence check: if it already exists and passes validation, its creation is skipped. There is no reuse mode to enable. The older `--reuse-existing` / `-ReuseExisting` and `--yes` / `-Yes` flags remain accepted for compatibility but have no effect. Azure subscription ownership does not imply Entra administration rights, and the scripts cannot establish that the signed-in user was historically the trial's creator.
 
@@ -79,7 +79,13 @@ If a WSL run reports **Unable to read JSON request payload**, check that you hav
 
 ### Subscription resource providers
 
-Both scripts read the same list from `scripts\resource-providers.json` and register providers on the **supplied subscription**, not on `hack-rg`. Registration runs after the setup preflight checks and before credential files, users, or the resource group are created. Providers already **Registered** are skipped; other states, including **Registering**, use `az provider register --wait`, followed by a status check. This can take several minutes per provider. Any registration error or unfinished registration stops setup explicitly; reruns recheck all providers without resetting users' passwords.
+Both scripts read the same list from `scripts\resource-providers.json` and request provider registration on the **supplied subscription**, not on `hack-rg`. Requests are submitted after the setup preflight checks and before credential files, users, or the resource group are created. Providers already **Registered** or **Registering** are skipped. Missing registrations use `az provider register` **without `--wait` or polling**, so setup continues once Azure accepts the requests. Command errors still stop setup explicitly; an in-progress registration is not an error. Reruns recheck statuses without resubmitting registrations already in progress or resetting users' passwords.
+
+**Before deploying Azure services:** Confirm that the providers needed by your chosen services show **Registered** under **Subscriptions** > your subscription > **Resource providers**. Registration can take several minutes after setup finishes. To check a specific provider from either shell:
+
+```shell
+az provider show --namespace "<provider-namespace>" --subscription "<subscription-id>" --query registrationState --output tsv
+```
 
 | Purpose | Providers |
 |---|---|
@@ -101,7 +107,7 @@ The additional Kubernetes coverage is for **AKS**, including its managed-identit
 2. Open **Subscriptions** and select the trial subscription. Confirm its **Subscription ID** and **Directory (tenant) ID**.
 3. Open **Microsoft Entra ID**. On **Overview**, confirm that the **Tenant ID** matches the subscription's directory ID. If needed, use **Directories + subscriptions** to switch directories.
 4. Record the tenant's primary domain, for example `<directory>.onmicrosoft.com`. Create all five accounts and the group below in this tenant, not in a separate tenant.
-5. In **Subscriptions** > your trial subscription > **Resource providers**, register each provider from the table above. Wait for each to show **Registered** before continuing. This subscription-level step is performed automatically if you use a setup script instead.
+5. In **Subscriptions** > your trial subscription > **Resource providers**, register each provider from the table above. You can continue identity setup while registration is in progress, but confirm **Registered** status before deploying services in Procedure 3. The scripts submit these subscription-level registration requests automatically, without waiting for completion.
 
 ## Part B: Create five member users and record credentials
 

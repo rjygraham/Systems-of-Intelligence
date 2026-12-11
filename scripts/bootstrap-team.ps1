@@ -174,24 +174,30 @@ try {
     Write-Host "Tenant: $tenant; subscription: $subscription; region: $Location"
     Write-Host "Will provision Azure Admin, hack-user01 through hack-user05@$domain, and hack-rg."
     Write-Host "Azure Admin will receive Owner and SandboxGroup Data Owner ONLY on $scope."
-    Write-Host 'Checking subscription resource providers. Registration can take several minutes per provider.'
+    Write-Host 'Checking subscription resource providers. Registration requests will not block setup.'
+    $providerRegistrationPending = $false
     foreach ($namespace in $providerNamespaces) {
         $provider = Invoke-AzJson -Arguments @('provider', 'show', '--namespace', $namespace, '--subscription', $subscription)
         if ($provider.registrationState -eq 'Registered') {
             Write-Host "Already registered: $namespace"
             continue
         }
-        Write-Host "Registering $namespace on subscription $subscription (current state: $($provider.registrationState))..."
+        if ($provider.registrationState -eq 'Registering') {
+            $providerRegistrationPending = $true
+            Write-Host "Registration already in progress: $namespace; skipping request."
+            continue
+        }
+        Write-Host "Requesting registration for $namespace on subscription $subscription (current state: $($provider.registrationState))..."
         try {
-            $null = Invoke-AzJson -Arguments @('provider', 'register', '--namespace', $namespace, '--subscription', $subscription, '--wait')
+            $null = Invoke-AzJson -Arguments @('provider', 'register', '--namespace', $namespace, '--subscription', $subscription)
         } catch {
             throw "Resource provider $namespace registration failed. Check subscription-level registration permissions and service availability, then rerun. $($_.Exception.Message)"
         }
-        $provider = Invoke-AzJson -Arguments @('provider', 'show', '--namespace', $namespace, '--subscription', $subscription)
-        if ($provider.registrationState -ne 'Registered') {
-            throw "Resource provider $namespace is $($provider.registrationState), not Registered. Resolve registration before rerunning."
-        }
-        Write-Host "Registered: $namespace"
+        $providerRegistrationPending = $true
+        Write-Host "Registration requested: $namespace (not waiting for completion)."
+    }
+    if ($providerRegistrationPending) {
+        Write-Host 'Provider registration may still be in progress. Confirm Registered status before deploying services.'
     }
 
     if ($existingUsers.Count -lt 5) {
@@ -277,6 +283,7 @@ try {
         Write-Host 'hack-rg already exists; skipping resource group creation.'
     }
     foreach ($role in @($ownerRole, $sandboxRole)) {
+        $roleName = if ($role -eq $ownerRole) { 'Owner' } else { 'Container Apps SandboxGroup Data Owner' }
         $assignments = @(Get-ExactRoleAssignments -Role $role)
         if ($assignments.Count -eq 0) {
             $null = Invoke-AzJson -Arguments @('role', 'assignment', 'create', '--assignee-object-id', $groupId,
@@ -284,7 +291,7 @@ try {
         } elseif ($assignments.Count -ne 1 -or (Test-RoleAssignmentCondition -Assignment $assignments[0])) {
             throw 'An existing role assignment is conditional or ambiguous. Review it before continuing.'
         } else {
-            Write-Host "Role assignment $role already exists on hack-rg; skipping creation."
+            Write-Host "Role assignment $roleName already exists on hack-rg; skipping creation."
         }
     }
 

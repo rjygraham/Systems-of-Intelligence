@@ -133,22 +133,29 @@ fi
 echo "Tenant: $tenant_id; subscription: $subscription_id; region: $location"
 echo "Will provision Azure Admin, hack-user01 through hack-user05@$domain, and hack-rg."
 echo "Azure Admin will receive Owner and SandboxGroup Data Owner ONLY on $scope."
-echo "Checking subscription resource providers. Registration can take several minutes per provider."
+echo "Checking subscription resource providers. Registration requests will not block setup."
+provider_registration_pending=false
 while IFS= read -r namespace; do
     registration_state=$(az_json provider show --namespace "$namespace" --subscription "$subscription_id" | jq -er '.registrationState')
     if [[ $registration_state == Registered ]]; then
         echo "Already registered: $namespace"
         continue
     fi
-    echo "Registering $namespace on subscription $subscription_id (current state: $registration_state)..."
-    if ! az_json provider register --namespace "$namespace" --subscription "$subscription_id" --wait >/dev/null; then
+    if [[ $registration_state == Registering ]]; then
+        provider_registration_pending=true
+        echo "Registration already in progress: $namespace; skipping request."
+        continue
+    fi
+    echo "Requesting registration for $namespace on subscription $subscription_id (current state: $registration_state)..."
+    if ! az_json provider register --namespace "$namespace" --subscription "$subscription_id" >/dev/null; then
         fail "Resource provider $namespace registration failed. Check subscription-level registration permissions and service availability, then rerun."
     fi
-    registration_state=$(az_json provider show --namespace "$namespace" --subscription "$subscription_id" | jq -er '.registrationState')
-    [[ $registration_state == Registered ]] ||
-        fail "Resource provider $namespace is $registration_state, not Registered. Resolve registration before rerunning."
-    echo "Registered: $namespace"
+    provider_registration_pending=true
+    echo "Registration requested: $namespace (not waiting for completion)."
 done <<< "$provider_namespaces"
+if $provider_registration_pending; then
+    echo "Provider registration may still be in progress. Confirm Registered status before deploying services."
+fi
 
 if $missing_users; then
     credentials_root="$HOME/.hackathon-credentials"
@@ -157,6 +164,7 @@ if $missing_users; then
     [[ -O $credentials_root ]] || fail "You must own the credential directory."
     chmod 700 "$credentials_root"
     credentials_dir=$(mktemp -d "$credentials_root/setup.XXXXXXXX")
+    chmod 700 "$credentials_dir"
     echo "Sensitive credential records: $credentials_dir"
     echo "Import these files into your approved password manager. Container users: do this before rebuilding. Do not share the whole directory."
 fi
@@ -183,7 +191,10 @@ for number in 01 02 03 04 05; do
         echo "$upn already exists; skipping user creation. Password unchanged."
     else
         record="$credentials_dir/$nickname.json"
+        : > "$record"
+        chmod 600 "$record"
         request_file=$(mktemp "$credentials_dir/request.XXXXXXXX")
+        chmod 600 "$request_file"
         openssl rand -base64 24 | jq -Rs --arg upn "$upn" --arg nickname "$nickname" --arg name "Hackathon User $number" \
             '{accountEnabled:true,displayName:$name,mailNickname:$nickname,userPrincipalName:$upn,userType:"Member",
               passwordProfile:{forceChangePasswordNextSignIn:true,password:("Aa1!" + rtrimstr("\n"))}}' > "$request_file"
@@ -199,6 +210,8 @@ for number in 01 02 03 04 05; do
             --headers Content-Type=application/json --body "@$request_body_path" | jq -er '.id')
         rm -f -- "$request_file"
         request_file=
+        : > "$record.tmp"
+        chmod 600 "$record.tmp"
         jq --arg id "$user_id" '. + {id:$id,status:"created"}' "$record" > "$record.tmp"
         mv -- "$record.tmp" "$record"
     fi
@@ -219,7 +232,7 @@ else
 fi
 
 ensure_role() {
-    local role=$1 assignments matches count
+    local role=$1 role_name=$2 assignments matches count
     assignments=$(az_json role assignment list --scope "$scope" --assignee-object-id "$group_id" \
         --fill-principal-name false --fill-role-definition-name false)
     matches=$(jq --arg scope "$scope" --arg principal "$group_id" --arg role "${role##*/}" \
@@ -232,11 +245,11 @@ ensure_role() {
     else
         jq -e 'length == 1 and (.[0].condition // "") == ""' <<< "$matches" >/dev/null ||
             fail "An existing role assignment is conditional or ambiguous. Review it before continuing."
-        echo "Role assignment $role already exists on hack-rg; skipping creation."
+        echo "Role assignment $role_name already exists on hack-rg; skipping creation."
     fi
 }
-ensure_role "$owner_role"
-ensure_role "$sandbox_role"
+ensure_role "$owner_role" "Owner"
+ensure_role "$sandbox_role" "Container Apps SandboxGroup Data Owner"
 
 members=$(az_json ad group member list --group "$group_id")
 jq -e --argjson expected "$expected_ids" '([.[].id] | sort) == ($expected | sort)' <<< "$members" >/dev/null ||

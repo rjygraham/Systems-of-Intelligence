@@ -12,7 +12,7 @@ The npm-based MCP setup in Procedure 4 is separate and requires an IT-approved e
 
 ## Verify the existing resource group
 
-1. Complete **Procedure 2: Run the team setup script (recommended)** and its **Part E** access checks first, or complete its manual alternative. The setup registers the subscription resource providers, creates **hack-rg**, and assigns the **Azure Admin** group both **Owner** and **Container Apps SandboxGroup Data Owner** on that resource group.
+1. Complete **Procedure 2: Run the team setup script (recommended)** and its **Part E** access checks first, or complete its manual alternative. The setup requests subscription provider registration, creates **hack-rg**, and assigns the **Azure Admin** group both **Owner** and **Container Apps SandboxGroup Data Owner** on that resource group.
 2. In the portal, open **Resource groups** > **hack-rg**. Confirm its subscription and region, and use that region for the services below. If the group is missing or setup was interrupted, have the original trial owner follow Procedure 2's rerun guidance (or complete its manual Part D) before continuing. Do not rerun a bootstrap script as a participant.
 3. Alternatively, with the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) installed, sign in with your assigned member account, select the subscription, and inspect the existing group:
 
@@ -109,7 +109,7 @@ If `docker` is missing or its server is unavailable inside an existing dev conta
 
 **Warnings:**
 - Container Apps Sandboxes need a **Microsoft Entra ID account**. Use the member accounts from Procedure 2, including for the Team Lead. A personal Microsoft account does not work. The free-trial/member-account combination still needs the dry-run check described in Procedures 1 and 2. See https://learn.microsoft.com/azure/container-apps/sandboxes-quickstart-portal.
-- The setup scripts in **Procedure 2** register the providers in `scripts\resource-providers.json`, including AKS (`Microsoft.ContainerService`), managed identities, and monitoring/policy dependencies. Manual setup teams must complete the equivalent registration in Procedure 2, Part A. For older setups, have the **original trial admin** rerun a current setup script with the same arguments (no reuse flag is needed), or register missing providers under **Subscriptions** > your subscription > **Resource providers**. Owner on `hack-rg` does not grant this subscription-level permission.
+- The setup scripts in **Procedure 2** request registration of the providers in `scripts\resource-providers.json`, including AKS (`Microsoft.ContainerService`), managed identities, and monitoring/policy dependencies. They do **not** wait for completion. Before creating service resources, confirm their providers show **Registered** using Procedure 2's portal or CLI status check. Manual setup teams must submit the equivalent registrations in Procedure 2, Part A. For older setups, have the **original trial admin** rerun a current setup script with the same arguments (no reuse flag is needed), or register missing providers under **Subscriptions** > your subscription > **Resource providers**. Owner on `hack-rg` does not grant this subscription-level permission.
 - The free trial has quotas. Check them early.
 
 **Learn more:**
