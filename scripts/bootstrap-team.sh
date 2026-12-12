@@ -9,6 +9,9 @@ usage() {
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 az_json() { az "$@" --only-show-errors --output json; }
+# Output formatting helpers (display only).
+rule() { echo "======================================================================"; }
+section() { echo; rule; echo "  $*"; rule; }
 
 if [[ ${1:-} == --help ]]; then usage; exit 0; fi
 [[ $# -ge 3 ]] || { usage >&2; exit 1; }
@@ -131,28 +134,36 @@ if [[ $group_exists == true ]]; then
         fail "hack-rg exists in a different region. Rerun with its existing region."
 fi
 
-echo "Tenant: $tenant_id; subscription: $subscription_id; region: $location"
-echo "Will provision Azure Admin, hack-user01 through hack-user05@$domain, and hack-rg."
-echo "Azure Admin will receive Owner and SandboxGroup Data Owner ONLY on $scope."
+section "Bootstrap plan"
+echo "  Tenant         : $tenant_id"
+echo "  Subscription   : $subscription_id"
+echo "  Region         : $location"
+echo "  Domain         : $domain"
+echo "  Group          : Azure Admin"
+echo "  Accounts       : hack-user01 through hack-user05@$domain"
+echo "  Resource group : hack-rg"
+echo "  Roles          : Owner and SandboxGroup Data Owner ONLY on $scope"
+
+section "Resource providers"
 echo "Checking subscription resource providers. Registration requests will not block setup."
 provider_registration_pending=false
 for namespace in "${provider_namespaces[@]}"; do
     registration_state=$(az_json provider show --namespace "$namespace" --subscription "$subscription_id" | jq -er '.registrationState')
     if [[ $registration_state == Registered ]]; then
-        echo "Already registered: $namespace"
+        echo "  - Already registered: $namespace"
         continue
     fi
     if [[ $registration_state == Registering ]]; then
         provider_registration_pending=true
-        echo "Registration already in progress: $namespace; skipping request."
+        echo "  - Registration already in progress: $namespace; skipping request."
         continue
     fi
-    echo "Requesting registration for $namespace on subscription $subscription_id (current state: $registration_state)..."
+    echo "  - Requesting registration for $namespace on subscription $subscription_id (current state: $registration_state)..."
     if ! az_json provider register --namespace "$namespace" --subscription "$subscription_id" >/dev/null; then
         fail "Resource provider $namespace registration failed. Check subscription-level registration permissions and service availability, then rerun."
     fi
     provider_registration_pending=true
-    echo "Registration requested: $namespace (not waiting for completion)."
+    echo "    Registration requested: $namespace (not waiting for completion)."
 done
 if $provider_registration_pending; then
     echo "Provider registration may still be in progress. Confirm Registered status before deploying services."
@@ -166,31 +177,40 @@ if $missing_users; then
     chmod 700 "$credentials_root"
     credentials_dir=$(mktemp -d "$credentials_root/setup.XXXXXXXX")
     chmod 700 "$credentials_dir"
-    echo "Sensitive credential records: $credentials_dir"
-    echo "Import these files into your approved password manager. Container users: do this before rebuilding. Do not share the whole directory."
+    section "Credentials folder for new accounts (SENSITIVE)"
+    echo "  $credentials_dir"
+    echo
+    echo "  One file per new account (hack-userNN.json) holding its initial password."
+    echo "  Import these files into your approved password manager. Container users: do this before rebuilding."
+    echo "  Do not share the whole directory."
 fi
+
+section "Azure Admin group and accounts"
 
 if [[ -z $group_id ]]; then
     group_id=$(az_json ad group create --display-name "Azure Admin" --mail-nickname AzureAdmin \
         --description "Hackathon team resource access" | jq -er '.id')
 else
-    echo "Azure Admin already exists; skipping group creation."
+    echo "  Azure Admin already exists; skipping group creation."
 fi
 owners=$(az_json ad group owner list --group "$group_id")
 if ! jq -e --arg id "$admin_id" 'any(.[]; .id == $id)' <<< "$owners" >/dev/null; then
     az_json ad group owner add --group "$group_id" --owner-object-id "$admin_id" >/dev/null
 else
-    echo "Admin is already a group owner; skipping owner assignment."
+    echo "  Admin is already a group owner; skipping owner assignment."
 fi
 
 expected_ids='[]'
+declare -A account_status=()
 for number in 01 02 03 04 05; do
     nickname="hack-user$number"
     upn="$nickname@$domain"
     if [[ -n ${existing_users[$nickname]:-} ]]; then
+        account_status[$nickname]=existing
         user_id=$(jq -er '.id' <<< "${existing_users[$nickname]}")
-        echo "$upn already exists; skipping user creation. Password unchanged."
+        echo "  $upn already exists; skipping user creation. Password unchanged."
     else
+        account_status[$nickname]=created
         record="$credentials_dir/$nickname.json"
         : > "$record"
         chmod 600 "$record"
@@ -221,9 +241,9 @@ for number in 01 02 03 04 05; do
     if [[ $is_member != true ]]; then
         az_json ad group member add --group "$group_id" --member-id "$user_id" >/dev/null
     else
-        echo "$upn is already a group member; skipping membership creation."
+        echo "  $upn is already a group member; skipping membership creation."
     fi
-    echo "Ready: $upn"
+    echo "  Ready: $upn"
 done
 
 if [[ $group_exists != true ]]; then
@@ -263,9 +283,32 @@ for role in "$owner_role" "${sandbox_role##*/}"; do
           (.roleDefinitionId | split("/")[-1]) == $role and (.condition // "") == "")' <<< "$assignments" >/dev/null ||
         fail "Role assignment verification failed. Allow propagation and rerun the same command."
 done
-echo "Setup complete. Azure Admin object ID: $group_id"
+section "Setup complete"
+echo "  Azure Admin object ID : $group_id"
+echo "  Resource group        : hack-rg ($location)"
+echo
+echo "  Accounts (sign in with these names):"
+for number in 01 02 03 04 05; do
+    nickname="hack-user$number"
+    echo
+    echo "    $nickname@$domain"
+    if [[ ${account_status[$nickname]} == created ]]; then
+        echo "      Status      : NEW - must change password at first sign-in"
+        echo "      Credentials : $credentials_dir/$nickname.json"
+    else
+        echo "      Status      : already existed - password unchanged, no credential file"
+    fi
+done
+echo
+rule
 if [[ -n $credentials_dir ]]; then
-    echo "Credentials for newly created users: $credentials_dir"
+    echo "  CREDENTIALS FOLDER (initial passwords for NEW accounts):"
+    echo
+    echo "    $credentials_dir"
+    echo
+    echo "  Earlier runs, if any, are in sibling folders under: $credentials_root"
+    echo "  Import these files into your approved password manager. Do not share the whole directory."
 else
-    echo "No new users were created; no credential files were generated. Existing passwords are unchanged."
+    echo "  No new users were created; no credential files were generated. Existing passwords are unchanged."
 fi
+rule
